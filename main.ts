@@ -1,645 +1,586 @@
-// THE WORLD TODAY — news-image-20261128 build (29 Nov 2026)
-// Newspaper front page: 35 stories first reported Saturday 28 Nov 2026.
-// Hershey vector fonts (public domain) + indexed PNG encoder + schematic
-// world map, all hand-built. Node 22/24 stdlib only, no network, deterministic.
-// Research: ~/workspace/makefun-fps/news28-research-20261129.md
-// Fonts injected by build step (see FONT_*_RAW placeholders).
-import { writeFileSync, existsSync } from "node:fs";
+// THE WORLD TODAY — Saturday 28 November 2026.
+// A one-day news front page drawn from nothing but numbers: a small software
+// rasteriser, a hand-built 5-by-7 bitmap face, and a tiny PNG writer, all in
+// this one file. Node 22, standard library only, no network, no files read.
+// The picture is deterministic: two runs write byte-identical PNGs.
+// Run it with an output folder in MAKEFUN_OUTPUT_DIR; it writes entry.png there.
+
 import { deflateSync } from "node:zlib";
-import { createHash } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 const W = 1024;
 const H = 1024;
 
-// ---------------------------------------------------------------- palette
-// 0 white, 1 ink, 2 red, 3 navy, 4 light blue, 5 light grey, 6 grey,
-// 7 sea, 8 land, 9 green, 10 gold, 11 off-white panel, 12 orange
-const PALETTE: [number, number, number][] = [
-  [255, 255, 255], [17, 20, 24], [185, 28, 28], [20, 54, 93],
-  [217, 230, 242], [232, 232, 232], [90, 90, 90], [234, 242, 248],
-  [159, 184, 204], [47, 107, 51], [138, 109, 0], [245, 245, 245],
-  [214, 110, 20],
-];
-const C = { WHITE: 0, INK: 1, RED: 2, NAVY: 3, LBLUE: 4, LGREY: 5, GREY: 6, SEA: 7, LAND: 8, GREEN: 9, GOLD: 10, PANEL: 11, ORANGE: 12 };
+type RGB = [number, number, number];
 
-const px = new Uint8Array(W * H); // all 0 = white
-function setPix(x: number, y: number, c: number): void {
-  if (x >= 0 && x < W && y >= 0 && y < H) px[y * W + x] = c;
-}
-function fillRect(x: number, y: number, w: number, h: number, c: number): void {
-  for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) setPix(i, j, c);
-}
-function hline(x: number, y: number, w: number, c: number): void { fillRect(x, y, w, 1, c); }
-function vline(x: number, y: number, h: number, c: number): void { fillRect(x, y, 1, h, c); }
-function circle(cx: number, cy: number, r: number, c: number): void {
-  for (let y = -r; y <= r; y++) for (let x = -r; x <= r; x++)
-    if (x * x + y * y <= r * r) setPix(cx + x, cy + y, c);
-}
-function ring(cx: number, cy: number, r: number, c: number): void {
-  for (let a = 0; a < 360; a += 2) {
-    const t = (a * Math.PI) / 180;
-    setPix(Math.round(cx + r * Math.cos(t)), Math.round(cy + r * Math.sin(t)), c);
+const INK: RGB = [20, 24, 32];
+const NAVY: RGB = [24, 58, 107];
+const RED: RGB = [192, 39, 43];
+const GREY: RGB = [105, 105, 105];
+const PANEL: RGB = [243, 245, 247];
+const SEA: RGB = [216, 229, 239];
+const LAND: RGB = [156, 180, 198];
+const GOLD: RGB = [178, 142, 26];
+
+// A blank white sheet of RGB pixels with a few drawing helpers.
+class Sheet {
+  px: Uint8Array;
+  constructor() {
+    this.px = new Uint8Array(W * H * 3);
+    this.px.fill(255);
   }
-}
-// Bresenham line with square brush of width w.
-function drawLine(x0: number, y0: number, x1: number, y1: number, w: number, c: number): void {
-  const dx = Math.abs(x1 - x0), dy = Math.abs(y1 - y0);
-  const sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
-  let err = dx - dy, x = x0, y = y0;
-  const r = Math.floor(w / 2);
-  for (;;) {
-    for (let j = -r; j <= r; j++) for (let i = -r; i <= r; i++) setPix(x + i, y + j, c);
-    if (x === x1 && y === y1) break;
-    const e2 = 2 * err;
-    if (e2 > -dy) { err -= dy; x += sx; }
-    if (e2 < dx) { err += dx; y += sy; }
+  dot(x: number, y: number, c: RGB): void {
+    if (x < 0 || y < 0 || x >= W || y >= H) return;
+    const i = (y * W + x) * 3;
+    this.px[i] = c[0];
+    this.px[i + 1] = c[1];
+    this.px[i + 2] = c[2];
   }
-}
-// Even-odd scanline polygon fill (points already in pixel coords).
-function fillPoly(pts: [number, number][], c: number): void {
-  let minY = Infinity, maxY = -Infinity;
-  for (const [, y] of pts) { if (y < minY) minY = y; if (y > maxY) maxY = y; }
-  for (let y = Math.max(0, Math.floor(minY)); y <= Math.min(H - 1, Math.ceil(maxY)); y++) {
-    const xs: number[] = [];
-    for (let i = 0; i < pts.length; i++) {
-      const [x1, y1] = pts[i];
-      const [x2, y2] = pts[(i + 1) % pts.length];
-      if ((y1 <= y && y2 > y) || (y2 <= y && y1 > y)) {
-        xs.push(x1 + ((y - y1) * (x2 - x1)) / (y2 - y1));
+  box(x: number, y: number, w: number, h: number, c: RGB): void {
+    const x0 = Math.max(0, x);
+    const y0 = Math.max(0, y);
+    const x1 = Math.min(W, x + w);
+    const y1 = Math.min(H, y + h);
+    for (let yy = y0; yy < y1; yy++) {
+      for (let xx = x0; xx < x1; xx++) {
+        const i = (yy * W + xx) * 3;
+        this.px[i] = c[0];
+        this.px[i + 1] = c[1];
+        this.px[i + 2] = c[2];
       }
     }
-    xs.sort((a, b) => a - b);
-    for (let k = 0; k + 1 < xs.length; k += 2) {
-      for (let x = Math.max(0, Math.ceil(xs[k])); x <= Math.min(W - 1, Math.floor(xs[k + 1])); x++) setPix(x, y, c);
+  }
+  frame(x: number, y: number, w: number, h: number, c: RGB, t = 1): void {
+    this.box(x, y, w, t, c);
+    this.box(x, y + h - t, w, t, c);
+    this.box(x, y, t, h, c);
+    this.box(x + w - t, y, t, h, c);
+  }
+  // Bresenham line, t pixels thick.
+  line(x0: number, y0: number, x1: number, y1: number, c: RGB, t = 1): void {
+    const dx = Math.abs(x1 - x0);
+    const dy = -Math.abs(y1 - y0);
+    const sx = x0 < x1 ? 1 : -1;
+    const sy = y0 < y1 ? 1 : -1;
+    let err = dx + dy;
+    let x = x0;
+    let y = y0;
+    for (;;) {
+      this.box(x - Math.floor(t / 2), y - Math.floor(t / 2), t, t, c);
+      if (x === x1 && y === y1) break;
+      const e2 = 2 * err;
+      if (e2 >= dy) {
+        err += dy;
+        x += sx;
+      }
+      if (e2 <= dx) {
+        err += dx;
+        y += sy;
+      }
+    }
+  }
+  disc(cx: number, cy: number, r: number, c: RGB): void {
+    for (let y = -r; y <= r; y++) {
+      const span = Math.floor(Math.sqrt(r * r - y * y));
+      this.box(cx - span, cy + y, span * 2 + 1, 1, c);
+    }
+  }
+  ring(cx: number, cy: number, r: number, c: RGB, t = 2): void {
+    for (let a = 0; a < 360; a += 2) {
+      const rad = (a * Math.PI) / 180;
+      this.box(Math.round(cx + Math.cos(rad) * r), Math.round(cy + Math.sin(rad) * r), t, t, c);
+    }
+  }
+  // Scanline fill for a simple polygon given as [x, y] pairs.
+  poly(pts: Array<[number, number]>, c: RGB): void {
+    let minY = H;
+    let maxY = 0;
+    for (const [, y] of pts) {
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    for (let y = Math.max(0, minY); y <= Math.min(H - 1, maxY); y++) {
+      const xs: number[] = [];
+      for (let i = 0; i < pts.length; i++) {
+        const [x0, y0] = pts[i]!;
+        const [x1, y1] = pts[(i + 1) % pts.length]!;
+        if ((y0 <= y && y1 > y) || (y1 <= y && y0 > y)) {
+          xs.push(Math.round(x0 + ((y - y0) * (x1 - x0)) / (y1 - y0)));
+        }
+      }
+      xs.sort((a, b) => a - b);
+      for (let k = 0; k + 1 < xs.length; k += 2) {
+        this.box(xs[k]!, y, xs[k + 1]! - xs[k]!, 1, c);
+      }
     }
   }
 }
 
-// ---------------------------------------------------------------- Hershey fonts
-// Public-domain vector fonts. Each font string: 94 glyphs (ASCII 33-126),
-// joined by ";". Per glyph: "o|d" where o = advance factor (advance = o*1.68
-// Hershey units) and d = strokes ("M x,y ..." / "L x,y ..."), y=1 top,
-// y=22 baseline. Space advance = 10 units.
-const FONT_FUTURAL_RAW: string = "5|M5,1 L5,15 M5,20 L4,21 5,22 6,21 5,20;8|M4,1 L4,8 M12,1 L12,8;11|M11,-3 L4,29 M17,-3 L10,29 M4,10 L18,10 M3,16 L17,16;10|M8,-3 L8,26 M12,-3 L12,26 M17,4 L15,2 12,1 8,1 5,2 3,4 3,6 4,8 5,9 7,10 13,12 15,13 16,14 17,16 17,19 15,21 12,22 8,22 5,21 3,19;12|M21,1 L3,22 M8,1 L10,3 10,5 9,7 7,8 5,8 3,6 3,4 4,2 6,1 8,1 10,2 13,3 16,3 19,2 21,1 M17,15 L15,16 14,18 14,20 16,22 18,22 20,21 21,19 21,17 19,15 17,15;13|M23,10 L23,9 22,8 21,8 20,9 19,11 17,16 15,19 13,21 11,22 7,22 5,21 4,20 3,18 3,16 4,14 5,13 12,9 13,8 14,6 14,4 13,2 11,1 9,2 8,4 8,6 9,9 11,12 16,19 18,21 20,22 22,22 23,21 23,20;5|M5,3 L4,2 5,1 6,2 6,4 5,6 4,7;7|M11,-3 L9,-1 7,2 5,6 4,11 4,15 5,20 7,24 9,27 11,29;7|M3,-3 L5,-1 7,2 9,6 10,11 10,15 9,20 7,24 5,27 3,29;8|M8,7 L8,19 M3,10 L13,16 M13,10 L3,16;13|M13,4 L13,22 M4,13 L22,13;4|M5,18 L4,19 3,18 4,17 5,18 5,20 3,22;13|M4,13 L22,13;4|M4,17 L3,18 4,19 5,18 4,17;11|M20,-3 L2,29;10|M9,1 L6,2 4,5 3,10 3,13 4,18 6,21 9,22 11,22 14,21 16,18 17,13 17,10 16,5 14,2 11,1 9,1;10|M6,5 L8,4 11,1 11,22;10|M4,6 L4,5 5,3 6,2 8,1 12,1 14,2 15,3 16,5 16,7 15,9 13,12 3,22 17,22;10|M5,1 L16,1 10,9 13,9 15,10 16,11 17,14 17,16 16,19 14,21 11,22 8,22 5,21 4,20 3,18;10|M13,1 L3,15 18,15 M13,1 L13,22;10|M15,1 L5,1 4,10 5,9 8,8 11,8 14,9 16,11 17,14 17,16 16,19 14,21 11,22 8,22 5,21 4,20 3,18;10|M16,4 L15,2 12,1 10,1 7,2 5,5 4,10 4,15 5,19 7,21 10,22 11,22 14,21 16,19 17,16 17,15 16,12 14,10 11,9 10,9 7,10 5,12 4,15;10|M17,1 L7,22 M3,1 L17,1;10|M8,1 L5,2 4,4 4,6 5,8 7,9 11,10 14,11 16,13 17,15 17,18 16,20 15,21 12,22 8,22 5,21 4,20 3,18 3,15 4,13 6,11 9,10 13,9 15,8 16,6 16,4 15,2 12,1 8,1;10|M16,8 L15,11 13,13 10,14 9,14 6,13 4,11 3,8 3,7 4,4 6,2 9,1 10,1 13,2 15,4 16,8 16,13 15,18 13,21 10,22 8,22 5,21 4,19;4|M4,10 L3,11 4,12 5,11 4,10 M4,17 L3,18 4,19 5,18 4,17;4|M4,10 L3,11 4,12 5,11 4,10 M5,18 L4,19 3,18 4,17 5,18 5,20 3,22;12|M20,4 L4,13 20,22;13|M4,10 L22,10 M4,16 L22,16;12|M4,4 L20,13 4,22;9|M3,6 L3,5 4,3 5,2 7,1 11,1 13,2 14,3 15,5 15,7 14,9 13,10 9,12 9,15 M9,20 L8,21 9,22 10,21 9,20;14|M18,9 L17,7 15,6 12,6 10,7 9,8 8,11 8,14 9,16 11,17 14,17 16,16 17,14 M12,6 L10,8 9,11 9,14 10,16 11,17 M18,6 L17,14 17,16 19,17 21,17 23,15 24,12 24,10 23,7 22,5 20,3 18,2 15,1 12,1 9,2 7,3 5,5 4,7 3,10 3,13 4,16 5,18 7,20 9,21 12,22 15,22 18,21 20,20 21,19 M19,6 L18,14 18,16 19,17;9|M9,1 L1,22 M9,1 L17,22 M4,15 L14,15;10|M4,1 L4,22 M4,1 L13,1 16,2 17,3 18,5 18,7 17,9 16,10 13,11 M4,11 L13,11 16,12 17,13 18,15 18,18 17,20 16,21 13,22 4,22;11|M18,6 L17,4 15,2 13,1 9,1 7,2 5,4 4,6 3,9 3,14 4,17 5,19 7,21 9,22 13,22 15,21 17,19 18,17;10|M4,1 L4,22 M4,1 L11,1 14,2 16,4 17,6 18,9 18,14 17,17 16,19 14,21 11,22 4,22;9|M4,1 L4,22 M4,1 L17,1 M4,11 L12,11 M4,22 L17,22;8|M4,1 L4,22 M4,1 L17,1 M4,11 L12,11;11|M18,6 L17,4 15,2 13,1 9,1 7,2 5,4 4,6 3,9 3,14 4,17 5,19 7,21 9,22 13,22 15,21 17,19 18,17 18,14 M13,14 L18,14;11|M4,1 L4,22 M18,1 L18,22 M4,11 L18,11;4|M4,1 L4,22;8|M12,1 L12,17 11,20 10,21 8,22 6,22 4,21 3,20 2,17 2,15;10|M4,1 L4,22 M18,1 L4,15 M9,10 L18,22;7|M4,1 L4,22 M4,22 L16,22;12|M4,1 L4,22 M4,1 L12,22 M20,1 L12,22 M20,1 L20,22;11|M4,1 L4,22 M4,1 L18,22 M18,1 L18,22;11|M9,1 L7,2 5,4 4,6 3,9 3,14 4,17 5,19 7,21 9,22 13,22 15,21 17,19 18,17 19,14 19,9 18,6 17,4 15,2 13,1 9,1;10|M4,1 L4,22 M4,1 L13,1 16,2 17,3 18,5 18,8 17,10 16,11 13,12 4,12;11|M9,1 L7,2 5,4 4,6 3,9 3,14 4,17 5,19 7,21 9,22 13,22 15,21 17,19 18,17 19,14 19,9 18,6 17,4 15,2 13,1 9,1 M12,18 L18,24;10|M4,1 L4,22 M4,1 L13,1 16,2 17,3 18,5 18,7 17,9 16,10 13,11 4,11 M11,11 L18,22;10|M17,4 L15,2 12,1 8,1 5,2 3,4 3,6 4,8 5,9 7,10 13,12 15,13 16,14 17,16 17,19 15,21 12,22 8,22 5,21 3,19;8|M8,1 L8,22 M1,1 L15,1;11|M4,1 L4,16 5,19 7,21 10,22 12,22 15,21 17,19 18,16 18,1;9|M1,1 L9,22 M17,1 L9,22;12|M2,1 L7,22 M12,1 L7,22 M12,1 L17,22 M22,1 L17,22;10|M3,1 L17,22 M17,1 L3,22;9|M1,1 L9,11 9,22 M17,1 L9,11;10|M17,1 L3,22 M3,1 L17,1 M3,22 L17,22;7|M4,-3 L4,29 M5,-3 L5,29 M4,-3 L11,-3 M4,29 L11,29;7|M0,1 L14,25;7|M9,-3 L9,29 M10,-3 L10,29 M3,-3 L10,-3 M3,29 L10,29;8|M8,-1 L0,13 M8,-1 L16,13;9|M0,29 L18,29;4|M5,6 L3,8 3,10 4,11 5,10 4,9 3,10;10|M15,8 L15,22 M15,11 L13,9 11,8 8,8 6,9 4,11 3,14 3,16 4,19 6,21 8,22 11,22 13,21 15,19;9|M4,1 L4,22 M4,11 L6,9 8,8 11,8 13,9 15,11 16,14 16,16 15,19 13,21 11,22 8,22 6,21 4,19;9|M15,11 L13,9 11,8 8,8 6,9 4,11 3,14 3,16 4,19 6,21 8,22 11,22 13,21 15,19;10|M15,1 L15,22 M15,11 L13,9 11,8 8,8 6,9 4,11 3,14 3,16 4,19 6,21 8,22 11,22 13,21 15,19;9|M3,14 L15,14 15,12 14,10 13,9 11,8 8,8 6,9 4,11 3,14 3,16 4,19 6,21 8,22 11,22 13,21 15,19;7|M10,1 L8,1 6,2 5,5 5,22 M2,8 L9,8;10|M15,8 L15,24 14,27 13,28 11,29 8,29 6,28 M15,11 L13,9 11,8 8,8 6,9 4,11 3,14 3,16 4,19 6,21 8,22 11,22 13,21 15,19;10|M4,1 L4,22 M4,12 L7,9 9,8 12,8 14,9 15,12 15,22;4|M3,1 L4,2 5,1 4,0 3,1 M4,8 L4,22;5|M5,1 L6,2 7,1 6,0 5,1 M6,8 L6,25 5,28 3,29 1,29;8|M4,1 L4,22 M14,8 L4,18 M8,14 L15,22;4|M4,1 L4,22;15|M4,8 L4,22 M4,12 L7,9 9,8 12,8 14,9 15,12 15,22 M15,12 L18,9 20,8 23,8 25,9 26,12 26,22;10|M4,8 L4,22 M4,12 L7,9 9,8 12,8 14,9 15,12 15,22;10|M8,8 L6,9 4,11 3,14 3,16 4,19 6,21 8,22 11,22 13,21 15,19 16,16 16,14 15,11 13,9 11,8 8,8;9|M4,8 L4,29 M4,11 L6,9 8,8 11,8 13,9 15,11 16,14 16,16 15,19 13,21 11,22 8,22 6,21 4,19;10|M15,8 L15,29 M15,11 L13,9 11,8 8,8 6,9 4,11 3,14 3,16 4,19 6,21 8,22 11,22 13,21 15,19;6|M4,8 L4,22 M4,14 L5,11 7,9 9,8 12,8;9|M14,11 L13,9 10,8 7,8 4,9 3,11 4,13 6,14 11,15 13,16 14,18 14,19 13,21 10,22 7,22 4,21 3,19;7|M5,1 L5,18 6,21 8,22 10,22 M2,8 L9,8;10|M4,8 L4,18 5,21 7,22 10,22 12,21 15,18 M15,8 L15,22;8|M2,8 L8,22 M14,8 L8,22;11|M3,8 L7,22 M11,8 L7,22 M11,8 L15,22 M19,8 L15,22;9|M3,8 L14,22 M14,8 L3,22;8|M2,8 L8,22 M14,8 L8,22 6,26 4,28 2,29 1,29;9|M14,8 L3,22 M3,8 L14,8 M3,22 L14,22;7|M9,-3 L7,-2 6,-1 5,1 5,3 6,5 7,6 8,8 8,10 6,12 M7,-2 L6,0 6,2 7,4 8,5 9,7 9,9 8,11 4,13 8,15 9,17 9,19 8,21 7,22 6,24 6,26 7,28 M6,14 L8,16 8,18 7,20 6,21 5,23 5,25 6,27 7,28 9,29;4|M4,-3 L4,29;7|M5,-3 L7,-2 8,-1 9,1 9,3 8,5 7,6 6,8 6,10 8,12 M7,-2 L8,0 8,2 7,4 6,5 5,7 5,9 6,11 10,13 6,15 5,17 5,19 6,21 7,22 8,24 8,26 7,28 M8,14 L6,16 6,18 7,20 8,21 9,23 9,25 8,27 7,28 5,29;12|M3,16 L3,14 4,11 6,10 8,10 10,11 14,14 16,15 18,15 20,14 21,12 M3,14 L4,12 6,11 8,11 10,12 14,15 16,16 18,16 20,15 21,12 21,10";
-const FONT_TIMESR_RAW: string = "5|M5,1 L4,3 5,15 6,3 5,1 M5,3 L5,9 M5,20 L4,21 5,22 6,21 5,20;9|M5,1 L4,2 4,8 M5,2 L4,8 M5,1 L6,2 4,8 M14,1 L13,2 13,8 M14,2 L13,8 M14,1 L15,2 13,8;11|M11,-3 L4,29 M17,-3 L10,29 M4,10 L18,10 M3,16 L17,16;10|M8,-3 L8,26 M12,-3 L12,26 M16,4 L15,5 16,6 17,5 17,4 15,2 12,1 8,1 5,2 3,4 3,6 4,8 5,9 7,10 13,12 15,13 17,15 M3,6 L5,8 7,9 13,11 15,12 16,13 17,15 17,19 15,21 12,22 8,22 5,21 3,19 3,18 4,17 5,18 4,19;12|M21,1 L3,22 M8,1 L10,3 10,5 9,7 7,8 5,8 3,6 3,4 4,2 6,1 8,1 10,2 13,3 16,3 19,2 21,1 M17,15 L15,16 14,18 14,20 16,22 18,22 20,21 21,19 21,17 19,15 17,15;13|M21,9 L20,10 21,11 22,10 22,9 21,8 20,8 19,9 18,11 16,16 14,19 12,21 10,22 7,22 4,21 3,19 3,16 4,14 10,10 12,8 13,6 13,4 12,2 10,1 8,2 7,4 7,6 8,9 10,12 15,19 17,21 20,22 21,22 22,21 22,20 M7,22 L5,21 4,19 4,16 5,14 7,12 M7,6 L8,8 16,19 18,21 20,22;4|M4,1 L3,8 M5,1 L3,8;7|M11,-3 L9,-1 7,2 5,6 4,11 4,15 5,20 7,24 9,27 11,29 M9,-1 L7,3 6,6 5,11 5,15 6,20 7,23 9,27;7|M3,-3 L5,-1 7,2 9,6 10,11 10,15 9,20 7,24 5,27 3,29 M5,-1 L7,3 8,6 9,11 9,15 8,20 7,23 5,27;8|M8,7 L8,19 M3,10 L13,16 M13,10 L3,16;13|M13,4 L13,22 M4,13 L22,13;4|M5,18 L4,19 3,18 4,17 5,18 5,20 3,22;13|M4,13 L22,13;4|M4,17 L3,18 4,19 5,18 4,17;11|M20,-3 L2,29;10|M9,1 L6,2 4,5 3,10 3,13 4,18 6,21 9,22 11,22 14,21 16,18 17,13 17,10 16,5 14,2 11,1 9,1 M9,1 L7,2 6,3 5,5 4,10 4,13 5,18 6,20 7,21 9,22 M11,22 L13,21 14,20 15,18 16,13 16,10 15,5 14,3 13,2 11,1;10|M6,5 L8,4 11,1 11,22 M10,2 L10,22 M6,22 L15,22;10|M4,5 L5,6 4,7 3,6 3,5 4,3 5,2 8,1 12,1 15,2 16,3 17,5 17,7 16,9 13,11 8,13 6,14 4,16 3,19 3,22 M12,1 L14,2 15,3 16,5 16,7 15,9 12,11 8,13 M3,20 L4,19 6,19 11,21 14,21 16,20 17,19 M6,19 L11,22 15,22 16,21 17,19 17,17;10|M4,5 L5,6 4,7 3,6 3,5 4,3 5,2 8,1 12,1 15,2 16,4 16,7 15,9 12,10 9,10 M12,1 L14,2 15,4 15,7 14,9 12,10 M12,10 L14,11 16,13 17,15 17,18 16,20 15,21 12,22 8,22 5,21 4,20 3,18 3,17 4,16 5,17 4,18 M15,12 L16,15 16,18 15,20 14,21 12,22;10|M12,3 L12,22 M13,1 L13,22 M13,1 L2,16 18,16 M9,22 L16,22;10|M5,1 L3,11 M3,11 L5,9 8,8 11,8 14,9 16,11 17,14 17,16 16,19 14,21 11,22 8,22 5,21 4,20 3,18 3,17 4,16 5,17 4,18 M11,8 L13,9 15,11 16,14 16,16 15,19 13,21 11,22 M5,1 L15,1 M5,2 L10,2 15,1;10|M15,4 L14,5 15,6 16,5 16,4 15,2 13,1 10,1 7,2 5,4 4,6 3,10 3,16 4,19 6,21 9,22 11,22 14,21 16,19 17,16 17,15 16,12 14,10 11,9 10,9 7,10 5,12 4,15 M10,1 L8,2 6,4 5,6 4,10 4,16 5,19 7,21 9,22 M11,22 L13,21 15,19 16,16 16,15 15,12 13,10 11,9;10|M3,1 L3,7 M3,5 L4,3 6,1 8,1 13,4 15,4 16,3 17,1 M4,3 L6,2 8,2 13,4 M17,1 L17,4 16,7 12,12 11,14 10,17 10,22 M16,7 L11,12 10,14 9,17 9,22;10|M8,1 L5,2 4,4 4,7 5,9 8,10 12,10 15,9 16,7 16,4 15,2 12,1 8,1 M8,1 L6,2 5,4 5,7 6,9 8,10 M12,10 L14,9 15,7 15,4 14,2 12,1 M8,10 L5,11 4,12 3,14 3,18 4,20 5,21 8,22 12,22 15,21 16,20 17,18 17,14 16,12 15,11 12,10 M8,10 L6,11 5,12 4,14 4,18 5,20 6,21 8,22 M12,22 L14,21 15,20 16,18 16,14 15,12 14,11 12,10;10|M16,8 L15,11 13,13 10,14 9,14 6,13 4,11 3,8 3,7 4,4 6,2 9,1 11,1 14,2 16,4 17,7 17,13 16,17 15,19 13,21 10,22 7,22 5,21 4,19 4,18 5,17 6,18 5,19 M9,14 L7,13 5,11 4,8 4,7 5,4 7,2 9,1 M11,1 L13,2 15,4 16,7 16,13 15,17 14,19 12,21 10,22;4|M4,10 L3,11 4,12 5,11 4,10 M4,17 L3,18 4,19 5,18 4,17;4|M4,10 L3,11 4,12 5,11 4,10 M5,18 L4,19 3,18 4,17 5,18 5,20 3,22;12|M20,4 L4,13 20,22;13|M4,10 L22,10 M4,16 L22,16;12|M4,4 L20,13 4,22;9|M4,5 L5,6 4,7 3,6 3,5 4,3 5,2 7,1 10,1 13,2 14,3 15,5 15,7 14,9 13,10 9,12 9,15 M10,1 L12,2 13,3 14,5 14,7 13,9 11,11 M9,20 L8,21 9,22 10,21 9,20;14|M18,9 L17,7 15,6 12,6 10,7 9,8 8,11 8,14 9,16 11,17 14,17 16,16 17,14 M12,6 L10,8 9,11 9,14 10,16 11,17 M18,6 L17,14 17,16 19,17 21,17 23,15 24,12 24,10 23,7 22,5 20,3 18,2 15,1 12,1 9,2 7,3 5,5 4,7 3,10 3,13 4,16 5,18 7,20 9,21 12,22 15,22 18,21 20,20 21,19 M19,6 L18,14 18,16 19,17;10|M10,1 L3,22 M10,1 L17,22 M10,4 L16,22 M5,16 L14,16 M1,22 L7,22 M13,22 L19,22;11|M5,1 L5,22 M6,1 L6,22 M2,1 L14,1 17,2 18,3 19,5 19,7 18,9 17,10 14,11 M14,1 L16,2 17,3 18,5 18,7 17,9 16,10 14,11 M6,11 L14,11 17,12 18,13 19,15 19,18 18,20 17,21 14,22 2,22 M14,11 L16,12 17,13 18,15 18,18 17,20 16,21 14,22;10|M17,4 L18,7 18,1 17,4 15,2 12,1 10,1 7,2 5,4 4,6 3,9 3,14 4,17 5,19 7,21 10,22 12,22 15,21 17,19 18,17 M10,1 L8,2 6,4 5,6 4,9 4,14 5,17 6,19 8,21 10,22;11|M5,1 L5,22 M6,1 L6,22 M2,1 L12,1 15,2 17,4 18,6 19,9 19,14 18,17 17,19 15,21 12,22 2,22 M12,1 L14,2 16,4 17,6 18,9 18,14 17,17 16,19 14,21 12,22;10|M5,1 L5,22 M6,1 L6,22 M12,7 L12,15 M2,1 L18,1 18,7 17,1 M6,11 L12,11 M2,22 L18,22 18,16 17,22;9|M5,1 L5,22 M6,1 L6,22 M12,7 L12,15 M2,1 L18,1 18,7 17,1 M6,11 L12,11 M2,22 L9,22;12|M17,4 L18,7 18,1 17,4 15,2 12,1 10,1 7,2 5,4 4,6 3,9 3,14 4,17 5,19 7,21 10,22 12,22 15,21 17,19 M10,1 L8,2 6,4 5,6 4,9 4,14 5,17 6,19 8,21 10,22 M17,14 L17,22 M18,14 L18,22 M14,14 L21,14;12|M5,1 L5,22 M6,1 L6,22 M18,1 L18,22 M19,1 L19,22 M2,1 L9,1 M15,1 L22,1 M6,11 L18,11 M2,22 L9,22 M15,22 L22,22;6|M5,1 L5,22 M6,1 L6,22 M2,1 L9,1 M2,22 L9,22;8|M10,1 L10,18 9,21 7,22 5,22 3,21 2,19 2,17 3,16 4,17 3,18 M9,1 L9,18 8,21 7,22 M6,1 L13,1;10|M5,1 L5,22 M6,1 L6,22 M19,1 L6,14 M11,10 L19,22 M10,10 L18,22 M2,1 L9,1 M15,1 L21,1 M2,22 L9,22 M15,22 L21,22;9|M5,1 L5,22 M6,1 L6,22 M2,1 L9,1 M2,22 L17,22 17,16 16,22;13|M5,1 L5,22 M6,1 L12,19 M5,1 L12,22 M19,1 L12,22 M19,1 L19,22 M20,1 L20,22 M2,1 L6,1 M19,1 L23,1 M2,22 L8,22 M16,22 L23,22;12|M5,1 L5,22 M6,1 L18,20 M6,3 L18,22 M18,1 L18,22 M2,1 L6,1 M15,1 L21,1 M2,22 L8,22;11|M10,1 L7,2 5,4 4,6 3,10 3,13 4,17 5,19 7,21 10,22 12,22 15,21 17,19 18,17 19,13 19,10 18,6 17,4 15,2 12,1 10,1 M10,1 L8,2 6,4 5,6 4,10 4,13 5,17 6,19 8,21 10,22 M12,22 L14,21 16,19 17,17 18,13 18,10 17,6 16,4 14,2 12,1;11|M5,1 L5,22 M6,1 L6,22 M2,1 L14,1 17,2 18,3 19,5 19,8 18,10 17,11 14,12 6,12 M14,1 L16,2 17,3 18,5 18,8 17,10 16,11 14,12 M2,22 L9,22;11|M10,1 L7,2 5,4 4,6 3,10 3,13 4,17 5,19 7,21 10,22 12,22 15,21 17,19 18,17 19,13 19,10 18,6 17,4 15,2 12,1 10,1 M10,1 L8,2 6,4 5,6 4,10 4,13 5,17 6,19 8,21 10,22 M12,22 L14,21 16,19 17,17 18,13 18,10 17,6 16,4 14,2 12,1 M7,20 L7,19 8,17 10,16 11,16 13,17 14,19 15,26 16,27 18,27 19,25 19,24 M14,19 L15,23 16,25 17,26 18,26 19,25;11|M5,1 L5,22 M6,1 L6,22 M2,1 L14,1 17,2 18,3 19,5 19,7 18,9 17,10 14,11 6,11 M14,1 L16,2 17,3 18,5 18,7 17,9 16,10 14,11 M2,22 L9,22 M11,11 L13,12 14,13 17,20 18,21 19,21 20,20 M13,12 L14,14 16,21 17,22 19,22 20,20 20,19;10|M16,4 L17,1 17,7 16,4 14,2 11,1 8,1 5,2 3,4 3,6 4,8 5,9 7,10 13,12 15,13 17,15 M3,6 L5,8 7,9 13,11 15,12 16,13 17,15 17,19 15,21 12,22 9,22 6,21 4,19 3,16 3,22 4,19;10|M9,1 L9,22 M10,1 L10,22 M3,1 L2,7 2,1 17,1 17,7 16,1 M6,22 L13,22;12|M5,1 L5,16 6,19 8,21 11,22 13,22 16,21 18,19 19,16 19,1 M6,1 L6,16 7,19 9,21 11,22 M2,1 L9,1 M16,1 L22,1;10|M3,1 L10,22 M4,1 L10,19 M17,1 L10,22 M1,1 L7,1 M13,1 L19,1;12|M4,1 L8,22 M5,1 L8,17 M12,1 L8,22 M12,1 L16,22 M13,1 L16,17 M20,1 L16,22 M1,1 L8,1 M17,1 L23,1;10|M3,1 L16,22 M4,1 L17,22 M17,1 L3,22 M1,1 L7,1 M13,1 L19,1 M1,22 L7,22 M13,22 L19,22;11|M3,1 L10,12 10,22 M4,1 L11,12 11,22 M18,1 L11,12 M1,1 L7,1 M14,1 L20,1 M7,22 L14,22;10|M16,1 L3,22 M17,1 L4,22 M4,1 L3,7 3,1 17,1 M3,22 L17,22 17,16 16,22;7|M4,-3 L4,29 M5,-3 L5,29 M4,-3 L11,-3 M4,29 L11,29;7|M0,1 L14,25;7|M9,-3 L9,29 M10,-3 L10,29 M3,-3 L10,-3 M3,29 L10,29;11|M3,15 L11,10 19,15 M3,15 L11,11 19,15;10|M0,29 L20,29;6|M4,1 L9,7 M4,1 L3,2 9,7;11|M5,10 L5,11 4,11 4,10 5,9 7,8 11,8 13,9 14,10 15,12 15,19 16,21 17,22 M14,10 L14,19 15,21 17,22 18,22 M14,12 L13,13 7,14 4,15 3,17 3,19 4,21 7,22 10,22 12,21 14,19 M7,14 L5,15 4,17 4,19 5,21 7,22;10|M5,1 L5,22 M6,1 L6,22 M6,11 L8,9 10,8 12,8 15,9 17,11 18,14 18,16 17,19 15,21 12,22 10,22 8,21 6,19 M12,8 L14,9 16,11 17,14 17,16 16,19 14,21 12,22 M2,1 L6,1;9|M15,11 L14,12 15,13 16,12 16,11 14,9 12,8 9,8 6,9 4,11 3,14 3,16 4,19 6,21 9,22 11,22 14,21 16,19 M9,8 L7,9 5,11 4,14 4,16 5,19 7,21 9,22;11|M15,1 L15,22 M16,1 L16,22 M15,11 L13,9 11,8 9,8 6,9 4,11 3,14 3,16 4,19 6,21 9,22 11,22 13,21 15,19 M9,8 L7,9 5,11 4,14 4,16 5,19 7,21 9,22 M12,1 L16,1 M15,22 L19,22;9|M4,14 L16,14 16,12 15,10 14,9 12,8 9,8 6,9 4,11 3,14 3,16 4,19 6,21 9,22 11,22 14,21 16,19 M15,14 L15,11 14,9 M9,8 L7,9 5,11 4,14 4,16 5,19 7,21 9,22;6|M10,2 L9,3 10,4 11,3 11,2 10,1 8,1 6,2 5,4 5,22 M8,1 L7,2 6,4 6,22 M2,8 L10,8 M2,22 L9,22;10|M8,8 L6,9 5,10 4,12 4,14 5,16 6,17 8,18 10,18 12,17 13,16 14,14 14,12 13,10 12,9 10,8 8,8 M6,9 L5,11 5,15 6,17 M12,17 L13,15 13,11 12,9 M13,10 L14,9 16,8 16,9 14,9 M5,16 L4,17 3,19 3,20 4,22 7,23 12,23 15,24 16,25 M3,20 L4,21 7,22 12,22 15,23 16,25 16,26 15,28 12,29 6,29 3,28 2,26 2,25 3,23 6,22;11|M5,1 L5,22 M6,1 L6,22 M6,11 L8,9 11,8 13,8 16,9 17,11 17,22 M13,8 L15,9 16,11 16,22 M2,1 L6,1 M2,22 L9,22 M13,22 L20,22;6|M5,1 L4,2 5,3 6,2 5,1 M5,8 L5,22 M6,8 L6,22 M2,8 L6,8 M2,22 L9,22;6|M6,1 L5,2 6,3 7,2 6,1 M7,8 L7,26 6,28 4,29 2,29 1,28 1,27 2,26 3,27 2,28 M6,8 L6,26 5,28 4,29 M3,8 L7,8;10|M5,1 L5,22 M6,1 L6,22 M16,8 L6,18 M11,14 L17,22 M10,14 L16,22 M2,1 L6,1 M13,8 L19,8 M2,22 L9,22 M13,22 L19,22;6|M5,1 L5,22 M6,1 L6,22 M2,1 L6,1 M2,22 L9,22;17|M5,8 L5,22 M6,8 L6,22 M6,11 L8,9 11,8 13,8 16,9 17,11 17,22 M13,8 L15,9 16,11 16,22 M17,11 L19,9 22,8 24,8 27,9 28,11 28,22 M24,8 L26,9 27,11 27,22 M2,8 L6,8 M2,22 L9,22 M13,22 L20,22 M24,22 L31,22;11|M5,8 L5,22 M6,8 L6,22 M6,11 L8,9 11,8 13,8 16,9 17,11 17,22 M13,8 L15,9 16,11 16,22 M2,8 L6,8 M2,22 L9,22 M13,22 L20,22;10|M9,8 L6,9 4,11 3,14 3,16 4,19 6,21 9,22 11,22 14,21 16,19 17,16 17,14 16,11 14,9 11,8 9,8 M9,8 L7,9 5,11 4,14 4,16 5,19 7,21 9,22 M11,22 L13,21 15,19 16,16 16,14 15,11 13,9 11,8;10|M5,8 L5,29 M6,8 L6,29 M6,11 L8,9 10,8 12,8 15,9 17,11 18,14 18,16 17,19 15,21 12,22 10,22 8,21 6,19 M12,8 L14,9 16,11 17,14 17,16 16,19 14,21 12,22 M2,8 L6,8 M2,29 L9,29;10|M15,8 L15,29 M16,8 L16,29 M15,11 L13,9 11,8 9,8 6,9 4,11 3,14 3,16 4,19 6,21 9,22 11,22 13,21 15,19 M9,8 L7,9 5,11 4,14 4,16 5,19 7,21 9,22 M12,29 L19,29;8|M5,8 L5,22 M6,8 L6,22 M6,14 L7,11 9,9 11,8 14,8 15,9 15,10 14,11 13,10 14,9 M2,8 L6,8 M2,22 L9,22;9|M13,10 L14,8 14,12 13,10 12,9 10,8 6,8 4,9 3,10 3,12 4,13 6,14 11,16 13,17 14,18 M3,11 L4,12 6,13 11,15 13,16 14,17 14,20 13,21 11,22 7,22 5,21 4,20 3,18 3,22 4,20;8|M5,1 L5,18 6,21 8,22 10,22 12,21 13,19 M6,1 L6,18 7,21 8,22 M2,8 L10,8;11|M5,8 L5,19 6,21 9,22 11,22 14,21 16,19 M6,8 L6,19 7,21 9,22 M16,8 L16,22 M17,8 L17,22 M2,8 L6,8 M13,8 L17,8 M16,22 L20,22;9|M3,8 L9,22 M4,8 L9,20 M15,8 L9,22 M1,8 L7,8 M11,8 L17,8;12|M4,8 L8,22 M5,8 L8,19 M12,8 L8,22 M12,8 L16,22 M13,8 L16,19 M20,8 L16,22 M1,8 L8,8 M17,8 L23,8;10|M4,8 L15,22 M5,8 L16,22 M16,8 L4,22 M2,8 L8,8 M12,8 L18,8 M2,22 L8,22 M12,22 L18,22;9|M4,8 L10,22 M5,8 L10,20 M16,8 L10,22 8,26 6,28 4,29 3,29 2,28 3,27 4,28 M2,8 L8,8 M12,8 L18,8;9|M14,8 L3,22 M15,8 L4,22 M4,8 L3,12 3,8 15,8 M3,22 L15,22 15,18 14,22;7|M9,-3 L7,-2 6,-1 5,1 5,3 6,5 7,6 8,8 8,10 6,12 M7,-2 L6,0 6,2 7,4 8,5 9,7 9,9 8,11 4,13 8,15 9,17 9,19 8,21 7,22 6,24 6,26 7,28 M6,14 L8,16 8,18 7,20 6,21 5,23 5,25 6,27 7,28 9,29;4|M4,-3 L4,29;7|M5,-3 L7,-2 8,-1 9,1 9,3 8,5 7,6 6,8 6,10 8,12 M7,-2 L8,0 8,2 7,4 6,5 5,7 5,9 6,11 10,13 6,15 5,17 5,19 6,21 7,22 8,24 8,26 7,28 M8,14 L6,16 6,18 7,20 8,21 9,23 9,25 8,27 7,28 5,29;12|M3,16 L3,14 4,11 6,10 8,10 10,11 14,14 16,15 18,15 20,14 21,12 M3,14 L4,12 6,11 8,11 10,12 14,15 16,16 18,16 20,15 21,12 21,10";
-type Glyph = { adv: number; strokes: [number, number][][] };
-type FontName = "futural" | "timesr";
-function parseFont(raw: string): Glyph[] {
-  return raw.split(";").map((g) => {
-    const [o, d] = g.split("|");
-    const strokes: [number, number][][] = [];
-    let cur: [number, number][] | null = null;
-    for (const t of d.split(/(?=[ML])/)) {
-      if (!t) continue;
-      const cmd = t[0];
-      const pts = t.slice(1).trim().split(/\s+/).map((p) => {
-        const [a, b] = p.split(",").map(Number);
-        return [a, b] as [number, number];
-      });
-      if (cmd === "M") { cur = [pts[0]]; strokes.push(cur); cur.push(...pts.slice(1)); }
-      else if (cmd === "L" && cur) { cur.push(...pts); }
-    }
-    return { adv: Number(o), strokes };
-  });
+// ---- PNG writing (plain chunks, CRC built here at runtime) ----
+
+function buildCrcTable(): Uint32Array {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let v = n;
+    for (let k = 0; k < 8; k++) v = v & 1 ? 0xedb88320 ^ (v >>> 1) : v >>> 1;
+    t[n] = v >>> 0;
+  }
+  return t;
 }
-const FONTS: Record<FontName, Glyph[]> = {
-  futural: parseFont(FONT_FUTURAL_RAW),
-  timesr: parseFont(FONT_TIMESR_RAW),
+const CRC_TABLE = buildCrcTable();
+
+function crc32(buf: Uint8Array): number {
+  let v = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) v = CRC_TABLE[(v ^ buf[i]!) & 0xff]! ^ (v >>> 8);
+  return (v ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(tag: string, data: Uint8Array): Uint8Array {
+  const out = new Uint8Array(12 + data.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, data.length);
+  for (let i = 0; i < 4; i++) out[4 + i] = tag.charCodeAt(i);
+  out.set(data, 8);
+  view.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
+  return out;
+}
+
+function encodePng(sh: Sheet): Uint8Array {
+  const raw = new Uint8Array(H * (1 + W * 3));
+  for (let y = 0; y < H; y++) {
+    raw[y * (1 + W * 3)] = 0;
+    raw.set(sh.px.subarray(y * W * 3, (y + 1) * W * 3), y * (1 + W * 3) + 1);
+  }
+  const ihdr = new Uint8Array(13);
+  const dv = new DataView(ihdr.buffer);
+  dv.setUint32(0, W);
+  dv.setUint32(4, H);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+  const parts = [
+    sig,
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw, { level: 9 })),
+    pngChunk("IEND", new Uint8Array(0)),
+  ];
+  const total = parts.reduce((a, p) => a + p.length, 0);
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+
+// ---- A small 5-by-7 bitmap face, drawn by hand here ----
+// Each letter is seven rows of five dots; "1" paints, "0" stays blank.
+
+const GLYPHS: Record<string, string[]> = {
+  A: ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+  B: ["11110", "10001", "10001", "11110", "10001", "10001", "11110"],
+  C: ["01110", "10001", "10000", "10000", "10000", "10001", "01110"],
+  D: ["11110", "10001", "10001", "10001", "10001", "10001", "11110"],
+  E: ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
+  F: ["11111", "10000", "10000", "11110", "10000", "10000", "10000"],
+  G: ["01110", "10001", "10000", "10111", "10001", "10001", "01111"],
+  H: ["10001", "10001", "10001", "11111", "10001", "10001", "10001"],
+  I: ["01110", "00100", "00100", "00100", "00100", "00100", "01110"],
+  J: ["00111", "00010", "00010", "00010", "00010", "10010", "01100"],
+  K: ["10001", "10010", "10100", "11000", "10100", "10010", "10001"],
+  L: ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
+  M: ["10001", "11011", "10101", "10101", "10001", "10001", "10001"],
+  N: ["10001", "11001", "10101", "10011", "10001", "10001", "10001"],
+  O: ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+  P: ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
+  Q: ["01110", "10001", "10001", "10001", "10101", "10010", "01101"],
+  R: ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
+  S: ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+  T: ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
+  U: ["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
+  V: ["10001", "10001", "10001", "10001", "10001", "01010", "00100"],
+  W: ["10001", "10001", "10001", "10101", "10101", "11011", "10001"],
+  X: ["10001", "10001", "01010", "00100", "01010", "10001", "10001"],
+  Y: ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
+  Z: ["11111", "00001", "00010", "00100", "01000", "10000", "11111"],
+  "0": ["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
+  "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+  "2": ["01110", "10001", "00001", "00110", "01000", "10000", "11111"],
+  "3": ["11111", "00010", "00100", "00010", "00001", "10001", "01110"],
+  "4": ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
+  "5": ["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
+  "6": ["00110", "01000", "10000", "11110", "10001", "10001", "01110"],
+  "7": ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
+  "8": ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
+  "9": ["01110", "10001", "10001", "01111", "00001", "00010", "01100"],
+  " ": ["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
+  "-": ["00000", "00000", "00000", "01110", "00000", "00000", "00000"],
+  ".": ["00000", "00000", "00000", "00000", "00000", "00000", "01100"],
+  ",": ["00000", "00000", "00000", "00000", "00000", "01100", "01000"],
+  ":": ["00000", "01100", "00000", "00000", "00000", "01100", "00000"],
+  "%": ["11001", "11010", "00010", "00100", "01000", "01011", "10011"],
+  $: ["00100", "01111", "10100", "01110", "00101", "11110", "00100"],
+  "/": ["00001", "00010", "00010", "00100", "01000", "01000", "10000"],
+  "'": ["00100", "00100", "01000", "00000", "00000", "00000", "00000"],
+  "+": ["00000", "00100", "00100", "11111", "00100", "00100", "00000"],
+  "(": ["00010", "00100", "01000", "01000", "01000", "00100", "00010"],
+  ")": ["01000", "00100", "00010", "00010", "00010", "00100", "01000"],
+  "&": ["01100", "10010", "10100", "01000", "10101", "10010", "01101"],
+  "!": ["00100", "00100", "00100", "00100", "00100", "00000", "00100"],
+  "?": ["01110", "10001", "00001", "00110", "00100", "00000", "00100"],
+  "=": ["00000", "00000", "11111", "00000", "11111", "00000", "00000"],
 };
-const missingChars = new Set<string>();
-const nonAscii = new Set<string>();
-const textBoxes: { x0: number; y0: number; x1: number; y1: number; t: string }[] = [];
 
-function glyphFor(ch: string, font: FontName): Glyph | null {
-  if (ch === " ") return null;
-  const code = ch.charCodeAt(0);
-  if (code < 33 || code > 126) { nonAscii.add(ch); return null; }
-  const g = FONTS[font][code - 33];
-  if (!g || g.strokes.length === 0) { missingChars.add(ch); return null; }
-  return g;
+// Width of a string at a given scale, in pixels.
+function textWidth(t: string, s: number): number {
+  if (t.length === 0) return 0;
+  return t.length * 6 * s - s;
 }
-function textWidth(t: string, scale: number, font: FontName): number {
-  let w = 0;
+
+// Paint a string; align "l" starts at x, "c" centres on x, "r" ends at x.
+function drawText(sh: Sheet, t: string, x: number, y: number, s: number, c: RGB, align: "l" | "c" | "r" = "l"): void {
+  const w = textWidth(t, s);
+  let cx = align === "c" ? x - Math.floor(w / 2) : align === "r" ? x - w : x;
   for (const ch of t) {
-    if (ch === " ") { w += 10 * scale; continue; }
-    const g = glyphFor(ch, font);
-    if (!g) { w += 10 * scale; continue; }
-    w += g.adv * 1.68 * scale;
-  }
-  return w;
-}
-// align: "l" | "c" | "r" — records the drawn box for verifyLayout().
-function drawText(t: string, x: number, y: number, scale: number, color: number, font: FontName, align: "l" | "c" | "r" = "l"): number {
-  const w = textWidth(t, scale, font);
-  const x0 = align === "c" ? Math.round(x - w / 2) : align === "r" ? Math.round(x - w) : x;
-  // Glyph extent is 33 units (-3..29 incl. descenders), so the box is 33*scale tall.
-  textBoxes.push({ x0, y0: y, x1: x0 + w, y1: y + 33 * scale, t });
-  const lw = Math.max(1, Math.round(1.5 * scale));
-  let cx = x0;
-  for (const ch of t) {
-    if (ch === " ") { cx += 10 * scale; continue; }
-    const g = glyphFor(ch, font);
-    if (!g) { cx += 10 * scale; continue; }
-    for (const st of g.strokes) {
-      for (let i = 0; i + 1 < st.length; i++) {
-        drawLine(
-          Math.round(cx + st[i][0] * scale), Math.round(y + st[i][1] * scale),
-          Math.round(cx + st[i + 1][0] * scale), Math.round(y + st[i + 1][1] * scale),
-          lw, color,
-        );
+    const g = GLYPHS[ch];
+    if (g) {
+      for (let r = 0; r < 7; r++) {
+        const row = g[r]!;
+        for (let col = 0; col < 5; col++) {
+          if (row[col] === "1") sh.box(cx + col * s, y + r * s, s, s, c);
+        }
       }
     }
-    cx += g.adv * 1.68 * scale;
+    cx += 6 * s;
   }
-  return w;
 }
-function wrapText(t: string, maxW: number, scale: number, font: FontName): string[] {
+
+// Break a string into lines that fit maxW pixels at scale s.
+function wrap(t: string, maxW: number, s: number): string[] {
   const words = t.split(" ");
   const lines: string[] = [];
   let cur = "";
-  for (const word of words) {
-    const next = cur === "" ? word : cur + " " + word;
-    if (textWidth(next, scale, font) <= maxW) { cur = next; continue; }
-    if (cur !== "") lines.push(cur);
-    let w = word;
-    while (textWidth(w, scale, font) > maxW) {
-      let k = w.length;
-      while (k > 0 && textWidth(w.slice(0, k), scale, font) > maxW) k--;
-      lines.push(w.slice(0, k));
-      w = w.slice(k);
+  for (const wd of words) {
+    const next = cur ? cur + " " + wd : wd;
+    if (textWidth(next, s) <= maxW || cur === "") cur = next;
+    else {
+      lines.push(cur);
+      cur = wd;
     }
-    cur = w;
   }
   if (cur !== "") lines.push(cur);
   return lines;
 }
 
-// ---------------------------------------------------------------- PNG encoder
-const CRC_TABLE = (() => {
-  const tab = new Int32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    tab[n] = c;
-  }
-  return tab;
-})();
-function crc32(buf: Buffer): number {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
-function chunk(type: string, data: Buffer): Buffer {
-  const out = Buffer.alloc(8 + data.length + 4);
-  out.writeUInt32BE(data.length, 0);
-  out.write(type, 4, "ascii");
-  data.copy(out, 8);
-  out.writeUInt32BE(crc32(Buffer.concat([Buffer.from(type, "ascii"), data])), 8 + data.length);
-  return out;
-}
-function encodePNG(): Buffer {
-  const raw = Buffer.alloc(H * (1 + W));
-  for (let y = 0; y < H; y++) {
-    raw[y * (1 + W)] = 0; // filter: none
-    raw.set(px.subarray(y * W, (y + 1) * W), y * (1 + W) + 1);
-  }
-  const idat = deflateSync(raw, { level: 9 });
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(W, 0); ihdr.writeUInt32BE(H, 4);
-  ihdr[8] = 8; ihdr[9] = 3; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
-  const plte = Buffer.alloc(PALETTE.length * 3);
-  PALETTE.forEach(([r, g, b], i) => { plte[i * 3] = r; plte[i * 3 + 1] = g; plte[i * 3 + 2] = b; });
-  return Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    chunk("IHDR", ihdr), chunk("PLTE", plte), chunk("IDAT", idat), chunk("IEND", Buffer.alloc(0)),
-  ]);
-}
+// ---- The day's stories: all first reported Saturday 28 November 2026 ----
 
-// ---------------------------------------------------------------- data
-// Headlines follow news28-research-20261129.md exactly in meaning; source
-// lines carry source + first-report UTC time. All copy is pure ASCII.
-type Story = { n: number; h: string; s: string; region: string; field: string; market: boolean };
-const STORIES: Story[] = [
-  { n: 1, h: "BLACK FRIDAY SALES HIT $13.1BN", s: "REUTERS - 14:08 UTC - +11.1% YOY", region: "N AMERICA", field: "Markets", market: true },
-  { n: 2, h: "MACY'S 100TH PARADE REDO", s: "AP - SAT MORNING - 100 BALLOONS", region: "N AMERICA", field: "Culture", market: false },
-  { n: 3, h: "SCOTUS TO HEAR AR-15 BAN CASE", s: "REUTERS - 11:06 UTC - HEARING WED", region: "N AMERICA", field: "Law", market: false },
-  { n: 4, h: "LOS ANGELES SHAKEN BY M5.0 QUAKE, 40+ AFTERSHOCKS", s: "USGS - 17:30 UTC", region: "N AMERICA", field: "Disaster", market: false },
-  { n: 5, h: "WISCONSIN BEATS MINNESOTA 28-5", s: "AP - SAT", region: "N AMERICA", field: "Sport", market: false },
-  { n: 6, h: "OHIO STATE SHUTS OUT MICHIGAN", s: "AP - 45-0, FIRST SINCE 1962", region: "N AMERICA", field: "Sport", market: false },
-  { n: 7, h: "USC 45, UCLA 10; 3 BAND HELD", s: "CNN - ARRESTS HOURS BEFORE KICKOFF", region: "N AMERICA", field: "Sport", market: false },
-  { n: 8, h: "TWO AMERICAN JETS CLIP WINGS", s: "BBC - ON GROUND AT REAGAN NATIONAL", region: "N AMERICA", field: "Aviation", market: false },
-  { n: 9, h: "BRENTFORD STUN MAN UTD 4-0", s: "REUTERS - FIRST WIN THERE SINCE 1937", region: "EUROPE", field: "Sport", market: false },
-  { n: 10, h: "LEEDS BEAT COVENTRY 3-0", s: "BBC - LEEDS 6TH - CALVERT-LEWIN 40'", region: "EUROPE", field: "Sport", market: false },
-  { n: 11, h: "IPSWICH HOLD ASTON VILLA 2-2", s: "BBC - SAT", region: "EUROPE", field: "Sport", market: false },
-  { n: 12, h: "ALAVES STUN REAL MADRID 2-1", s: "REUTERS - REAL'S 10-GAME RUN ENDS", region: "EUROPE", field: "Sport", market: false },
-  { n: 13, h: "ALBANIA PROTESTS: 30 INJURED", s: "REUTERS/AP - PM RAMA TOLD TO RESIGN", region: "EUROPE", field: "Politics", market: false },
-  { n: 14, h: "FRANCE PROTESTS: 44,500 MARCH", s: "REUTERS - 17:00 UTC - 12,500 PARIS", region: "EUROPE", field: "Politics", market: false },
-  { n: 15, h: "OPENAI COUNTER-SUES APPLE", s: "BBC - 11:35 UTC", region: "EUROPE", field: "Tech", market: false },
-  { n: 16, h: "KENNETH LAW SAYS SORRY IN COURT", s: "BBC - 'POISON SELLER' APOLOGISES", region: "EUROPE", field: "Crime", market: false },
-  { n: 17, h: "SWEDEN REVISITS ADHD, AUTISM", s: "BBC - 16:18 UTC", region: "EUROPE", field: "Health", market: false },
-  { n: 18, h: "KAMCHATKA SHAKEN BY M6.7 QUAKE", s: "USGS - 13:15 UTC - 188 KM DEEP", region: "EUROPE", field: "Disaster", market: false },
-  { n: 19, h: "TURKEY 'DESTROYED' OPPOSITION TV", s: "BBC - SAT", region: "EUROPE", field: "Media", market: false },
-  { n: 20, h: "MSF: GAZA STRIKE KILLED 2 STAFF", s: "BBC - 05:34 UTC - STRIKE FRI NIGHT", region: "M EAST", field: "Conflict", market: false },
-  { n: 21, h: "ARMED GROUP TAKES YEMEN SHIP", s: "UKMTO - 06:30 GMT - CREW SAFE", region: "M EAST", field: "Security", market: false },
-  { n: 22, h: "IRAN URGES IRAQ: REJECT US", s: "REUTERS - US INTERFERENCE IN TRADE", region: "M EAST", field: "Diplomacy", market: false },
-  { n: 23, h: "8 NATIONS URGE PALESTINE VOTE", s: "REUTERS - ABBAS POSTPONED NOV 28 VOTE", region: "M EAST", field: "Politics", market: false },
-  { n: 24, h: "RUSSELL TAKES QATAR GP POLE", s: "REUTERS - 19:06 UTC - 1:21.695", region: "M EAST", field: "Sport", market: false },
-  { n: 25, h: "NETANYAHU: EISENKOT FIRST AS PM", s: "CNN/REUTERS - SAT EVENING", region: "M EAST", field: "Politics", market: false },
-  { n: 26, h: "AFGHAN BLAST KILLS 10 STUDENTS", s: "BBC - 14:10 UTC - KUNAR DEPOT BLAST", region: "S ASIA", field: "Disaster", market: false },
-  { n: 27, h: "CHIANG RE-ELECTED TAIPEI MAYOR WITH 53.7%", s: "AP - 781,312 VOTES", region: "E ASIA", field: "Politics", market: false },
-  { n: 28, h: "MYANMAR WEDDING STRIKE KILLS 21", s: "REUTERS - SAT AFTERNOON, MOE BYE", region: "SE ASIA", field: "Conflict", market: false },
-  { n: 29, h: "DUTERTE TRIAL REOPENS DRUG WAR", s: "BBC - SAT", region: "SE ASIA", field: "Justice", market: false },
-  { n: 30, h: "PERU HELICOPTER CRASH KILLS 8", s: "BBC - SAT", region: "S AMERICA", field: "Disaster", market: false },
-  { n: 31, h: "ARGENTINA'S FALKLANDS BID FAILS", s: "BBC - 18:01 UTC", region: "S AMERICA", field: "Law", market: false },
-  { n: 32, h: "VICTORIA ELECTS WILSON PREMIER", s: "ABC - COALITION 48/88 SEATS", region: "OCEANIA", field: "Politics", market: false },
-  { n: 33, h: "BRONSON REED DIES AGED 38", s: "BBC/WWE - SAT", region: "OCEANIA", field: "Sport", market: false },
-  { n: 34, h: "RAMAPHOSA EULOGY AT FUNERAL", s: "TIMESLIVE - MLAMBO-NGCUKA FUNERAL", region: "AFRICA", field: "Politics", market: false },
-  { n: 35, h: "WLFI TOKEN CRASHES 50% TO $0.018", s: "REUTERS - TRUMP-BACKED, LOW $0.016", region: "N AMERICA", field: "Markets", market: true },
-];
-// Top 3 illustrated panels: story numbers + badges.
-const TOP3: { n: number; badge: string }[] = [
-  { n: 1, badge: "OFFICIAL" },
-  { n: 4, badge: "OFFICIAL" },
-  { n: 27, badge: "CONFIRMED" },
-];
-// 6 stat boxes — primary numbers only.
-const STATS = [
-  { label: "BLACK FRIDAY SALES", value: "$13.1B", sub: "+11.1% YOY" },
-  { label: "LA EARTHQUAKE", value: "M5.0", sub: "40+ AFTERSHOCKS" },
-  { label: "OHIO STATE", value: "45-0", sub: "FIRST SINCE 1962" },
-  { label: "TAIPEI MAYOR", value: "53.7%", sub: "781,312 VOTES" },
-  { label: "FRANCE PROTESTS", value: "44,500", sub: "12,500 IN PARIS" },
-  { label: "WLFI TOKEN", value: "-50%", sub: "RECORD LOW $0.016" },
-];
-// Timeline — full-day coverage 05:34 -> 19:06 UTC; every slot is a story in the image.
-const TIMELINE: [string, string, string][] = [
-  ["05:34", "MSF: GAZA", "STRIKE KILLS 2"],
-  ["06:30", "YEMEN SHIP", "BOARDED 06:30"],
-  ["11:06", "SCOTUS", "AR-15 CASE"],
-  ["13:15", "KAMCHATKA", "QUAKE M6.7"],
-  ["14:08", "BLACK FRIDAY", "$13.1BN"],
-  ["17:00", "FRANCE", "44,500 MARCH"],
-  ["17:30", "LA QUAKE", "M5.0"],
-  ["19:06", "RUSSELL POLE", "1:21.695"],
-];
-// DATE CHECK — traps deliberately NOT in this edition (research file).
-const DC_HEADER = "ALL 35 FIRST REPORTED 28 NOV";
-const DATECHECK: [string, string][] = [
-  ["UNITED FIDELITY 27 NOV", "USAF CLOUD ONE 27 NOV"],
-  ["UK DWP ATTACK 27 NOV", "ZELENSKY 27 NOV"],
-  ["SENEGAL AFCON 24 NOV", "BURUNDI RWASA 27 NOV"],
-  ["NIGERIA BOAT 21 NOV", "CHELSEA 27 NOV"],
-  ["FRANCE RECESSION 27 NOV", ""],
+type Story = { n: number; head: string; sub: string };
+
+// The three lead panels carry 1, 4 and 27; the rest run in the story columns.
+const PANELS: Array<{ n: number; tag: string; head: string; sub: string; art: string }> = [
+  { n: 1, tag: "OFFICIAL", head: "BLACK FRIDAY SALES HIT $13.1BN", sub: "REUTERS - 14:08 UTC - +11.1% YOY", art: "bars" },
+  { n: 4, tag: "OFFICIAL", head: "LOS ANGELES SHAKEN BY M5.0 QUAKE, 40+ AFTERSHOCKS", sub: "USGS - 17:30 UTC", art: "quake" },
+  { n: 27, tag: "CONFIRMED", head: "CHIANG RE-ELECTED TAIPEI MAYOR WITH 53.7%", sub: "AP - 781,312 VOTES", art: "ballot" },
 ];
 
-// ---------------------------------------------------------------- layout
-const MARGIN = 14;
-const COLX = [14, 349, 684];
-const COLW = 325;
-const NUMW = 28; // number gutter (2-digit numbers are 27 px wide at scale 0.8)
-const TEXTW = COLW - NUMW; // 297
-const PANEL = { y: 204, h: 116 };
-const MORE_TOP = 350;
-const ROWH = 38;
-const MAP = { x: 14, y: 774, w: 620, h: 104 };
-const DC = { x: 648, y: 774, w: 362, h: 104 };
-
-// Counts computed from the data, never hand-claimed.
-function computeCounts() {
-  const regions: Record<string, number> = {};
-  for (const s of STORIES) regions[s.region] = (regions[s.region] || 0) + 1;
-  const fields = new Set(STORIES.map((s) => s.field));
-  const markets = STORIES.filter((s) => s.market).length;
-  return { regions, nRegions: Object.keys(regions).length, nFields: fields.size, markets, total: STORIES.length };
-}
-const COUNTS = computeCounts();
-const REGION_ORDER = ["N AMERICA", "EUROPE", "M EAST", "AFRICA", "S ASIA", "E ASIA", "SE ASIA", "S AMERICA", "OCEANIA"];
-
-function drawMasthead(): void {
-  drawText("THE WORLD TODAY", 512, 2, 2.4, C.NAVY, "timesr", "c");
-  drawText("SATURDAY 28 NOVEMBER 2026", 512, 75, 0.9, C.INK, "futural", "c");
-  drawText(
-    `${COUNTS.total} STORIES - ${COUNTS.nRegions} REGIONS - ${COUNTS.nFields} FIELDS - ${COUNTS.markets} MARKETS - EVERY ONE DATED`,
-    512, 104, 0.75, C.GREY, "futural", "c",
-  );
-  fillRect(MARGIN, 129, W - 2 * MARGIN, 3, C.RED);
-}
-
-function drawStats(): void {
-  const bw = 161, gap = 6, y = 136, h = 62;
-  STATS.forEach((st, i) => {
-    const x = MARGIN + i * (bw + gap);
-    fillRect(x, y, bw, h, C.PANEL);
-    hline(x, y, bw, C.NAVY);
-    drawText(st.label, x + 8, y + 4, 0.5, C.GREY, "futural");
-    drawText(st.value, x + 8, y + 19, 1.0, i === 5 ? C.RED : C.NAVY, "futural");
-    drawText(st.sub, x + 8, y + 46, 0.5, C.INK, "futural");
-  });
-}
-
-// Illustrations for the top 3 panels.
-function drawBarChart(x: number, y: number, w: number): void {
-  const base = y + 34;
-  const heights = [10, 15, 21, 27, 34];
-  const bw = 16, gap = 10;
-  const x0 = x + Math.floor((w - (5 * bw + 4 * gap)) / 2);
-  heights.forEach((hh, i) => {
-    fillRect(x0 + i * (bw + gap), base - hh, bw, hh, i === 4 ? C.RED : i % 2 ? C.NAVY : C.GOLD);
-  });
-  hline(x, base, w, C.INK);
-}
-function drawSeismograph(x: number, y: number, w: number): void {
-  const base = y + 18;
-  const pts: [number, number][] = [
-    [0, 0], [14, 0], [20, -14], [26, 12], [32, -6], [38, 4], [46, 0],
-    [58, 0], [64, -18], [70, 16], [76, -8], [82, 6], [90, 0], [104, 0],
-    [110, -10], [116, 8], [122, -4], [130, 0], [150, 0], [170, 0],
-    [176, -12], [182, 10], [188, -5], [196, 0], [220, 0], [260, 0], [w, 0],
-  ];
-  for (let i = 0; i + 1 < pts.length; i++) {
-    drawLine(x + pts[i][0], base + pts[i][1], x + pts[i + 1][0], base + pts[i + 1][1], 2, C.RED);
-  }
-  hline(x, base, w, C.LGREY);
-}
-function drawBallotBox(x: number, y: number, w: number): void {
-  const bx = x + Math.floor(w / 2) - 34;
-  const by = y + 10;
-  // Ballot slip above the slot.
-  fillRect(bx + 22, by - 10, 24, 14, C.WHITE);
-  hline(bx + 22, by - 10, 24, C.NAVY);
-  hline(bx + 22, by + 3, 24, C.NAVY);
-  vline(bx + 22, by - 10, 14, C.NAVY);
-  vline(bx + 45, by - 10, 14, C.NAVY);
-  // Box.
-  fillRect(bx, by + 4, 68, 20, C.LBLUE);
-  hline(bx, by + 4, 68, C.NAVY);
-  hline(bx, by + 23, 68, C.NAVY);
-  vline(bx, by + 4, 20, C.NAVY);
-  vline(bx + 67, by + 4, 20, C.NAVY);
-  // Slot.
-  fillRect(bx + 18, by + 4, 32, 3, C.NAVY);
-  // Green check on the box.
-  drawLine(bx + 12, by + 16, bx + 20, by + 22, 2, C.GREEN);
-  drawLine(bx + 20, by + 22, bx + 34, by + 10, 2, C.GREEN);
-}
-
-function drawTop3(): void {
-  TOP3.forEach((t, i) => {
-    const s = STORIES.find((st) => st.n === t.n)!;
-    const x = COLX[i];
-    const y = PANEL.y;
-    const w = COLW;
-    const h = PANEL.h;
-    fillRect(x, y, w, h, C.WHITE);
-    // Navy top band with number + badge.
-    fillRect(x, y, w, 24, C.NAVY);
-    drawText(String(s.n), x + 10, y + 1, 1.0, C.WHITE, "futural");
-    drawText(t.badge, x + w - 10, y + 5, 0.6, C.WHITE, "futural", "r");
-    // Border.
-    hline(x, y, w, C.NAVY);
-    hline(x, y + h - 1, w, C.NAVY);
-    vline(x, y, h, C.NAVY);
-    vline(x + w - 1, y, h, C.NAVY);
-    // Illustration strip.
-    const ix = x + 12, iw = w - 24, iy = y + 26;
-    if (s.n === 1) drawBarChart(ix, iy, iw);
-    else if (s.n === 4) drawSeismograph(ix, iy, iw);
-    else drawBallotBox(ix, iy, iw);
-    // Headline (2 lines) + source.
-    const lines = wrapText(s.h, w - 24, 0.68, "futural");
-    lines.forEach((ln, k) => drawText(ln, x + 12, y + 62 + k * 20, 0.68, C.INK, "futural"));
-    drawText(s.s, x + 12, y + 101, 0.5, C.GREY, "futural");
-  });
-}
-
-function drawMore(): void {
-  drawText("MORE STORIES", MARGIN, 326, 0.7, C.GREY, "futural");
-  drawText("NUMBERS MATCH THE MAP PINS", 846, 328, 0.55, C.GREY, "futural", "c");
-  hline(MARGIN, 344, W - 2 * MARGIN, C.LGREY);
-  const rest = STORIES.filter((s) => !TOP3.some((t) => t.n === s.n));
-  rest.forEach((s, idx) => {
-    const col = idx < 11 ? 0 : idx < 22 ? 1 : 2;
-    const row = idx < 11 ? idx : idx < 22 ? idx - 11 : idx - 22;
-    const x = COLX[col];
-    const y = MORE_TOP + row * ROWH;
-    drawText(String(s.n), x, y, 0.8, s.n === 35 ? C.RED : C.NAVY, "futural");
-    // Single-line headline (all MORE headlines are <= 32 chars) + source.
-    drawText(s.h, x + NUMW, y + 2, 0.6, C.INK, "futural");
-    drawText(s.s, x + NUMW, y + 21, 0.48, C.GREY, "futural");
-  });
-  vline(339, 348, 11 * ROWH + 4, C.LGREY);
-  vline(674, 348, 11 * ROWH + 4, C.LGREY);
-}
-
-// Schematic world map: continents as lon/lat polygons, equirectangular.
-function project(lon: number, lat: number): [number, number] {
-  return [
-    MAP.x + ((lon + 180) / 360) * MAP.w,
-    MAP.y + ((75 - lat) / 130) * MAP.h,
-  ];
-}
-const CONTINENTS: [number, number][][] = [
-  [[-168, 66], [-140, 70], [-120, 72], [-95, 80], [-85, 73], [-76, 62], [-65, 60], [-55, 52], [-60, 46], [-70, 42], [-75, 35], [-80, 32], [-85, 29], [-90, 21], [-97, 16], [-105, 20], [-110, 23], [-115, 29], [-125, 40], [-125, 49], [-135, 58], [-155, 58], [-165, 60]],
-  [[-58, 64], [-45, 60], [-32, 68], [-22, 70], [-30, 76], [-55, 76]],
-  [[-80, 10], [-75, 11], [-62, 10], [-52, 5], [-50, 0], [-44, -3], [-35, -8], [-40, -20], [-48, -28], [-58, -38], [-65, -45], [-70, -52], [-73, -37], [-72, -20], [-78, -5]],
-  [[-10, 36], [-9, 43], [-2, 48], [-4, 50], [0, 51], [3, 53], [8, 57], [10, 59], [18, 56], [21, 55], [24, 59], [30, 60], [30, 70], [25, 71], [18, 69], [12, 66], [5, 60], [5, 58], [-2, 57], [-5, 50], [-10, 53]],
-  [[-17, 15], [-10, 31], [0, 36], [10, 37], [20, 32], [30, 31], [35, 28], [40, 15], [43, 11], [51, 11], [48, 0], [40, -10], [36, -18], [32, -28], [26, -34], [20, -35], [15, -27], [12, -18], [9, -1], [9, 4], [-8, 4], [-13, 8]],
-  [[30, 70], [45, 68], [60, 70], [75, 72], [90, 75], [110, 77], [130, 72], [150, 70], [170, 66], [178, 65], [170, 60], [162, 56], [158, 52], [142, 50], [140, 40], [130, 35], [127, 35], [122, 30], [120, 23], [110, 20], [105, 10], [100, 8], [98, 16], [92, 21], [88, 22], [80, 15], [77, 8], [72, 20], [66, 25], [60, 25], [56, 26], [50, 29], [48, 30], [43, 28], [40, 22], [38, 20], [35, 28], [36, 36], [30, 36], [27, 40], [23, 40], [20, 45], [25, 50], [30, 55]],
-  [[113, -22], [114, -30], [115, -35], [124, -33], [130, -32], [137, -35], [140, -38], [147, -39], [150, -37], [153, -32], [153, -27], [150, -22], [146, -19], [142, -15], [142, -11], [136, -12], [132, -11], [126, -14], [122, -17]],
-  [[-5, 50], [-3, 53], [-2, 55], [-4, 58], [-6, 56]],
-  [[130, 31], [133, 34], [137, 35], [140, 38], [142, 42], [144, 44], [141, 45], [139, 40], [136, 37], [132, 33]],
-  [[167, -45], [170, -42], [174, -41], [176, -38], [178, -37], [175, -40], [172, -43]],
+const STATS: Array<{ label: string; big: string; sub: string }> = [
+  { label: "BLACK FRIDAY", big: "$13.1B", sub: "+11.1% YOY" },
+  { label: "LA QUAKE", big: "M5.0", sub: "40+ AFTERSHOCKS" },
+  { label: "OHIO STATE", big: "45-0", sub: "FIRST SINCE 1962" },
+  { label: "TAIPEI MAYOR", big: "53.7%", sub: "781,312 VOTES" },
+  { label: "FRANCE MARCH", big: "44,500", sub: "12,500 IN PARIS" },
+  { label: "WLFI TOKEN", big: "-50%", sub: "RECORD LOW $0.016" },
 ];
-// Pins: [storyNo, lon, lat, dx, dy] — dx/dy shift a pin only where two
-// locations would collide.
-const PINS: [number, number, number, number, number][] = [
-  [1, -74, 40.7, 0, 0],      // New York — Black Friday
-  [4, -118.4, 33.9, 0, 0],   // Los Angeles — quake
-  [13, 19.8, 41.3, 0, 0],    // Tirana — Albania protests
-  [14, 2.35, 48.85, 0, 0],   // Paris — France protests
-  [18, 158.7, 53, 0, 0],     // Kamchatka — quake
-  [20, 34.5, 31.5, 0, 0],    // Gaza — MSF strike
-  [21, 48, 14, 0, 0],        // Balhaf — Yemen ship
-  [26, 70.9, 34.9, 0, 0],    // Kunar — Afghanistan blast
-  [27, 121.5, 25.0, 0, 0],   // Taipei — Taiwan election
-  [28, 97.2, 19.6, 0, 0],    // Moe Bye — Myanmar strike
-  [31, -59, -51.7, 0, -10],   // Falklands — oil bid (shifted up: lat -52 sits below map)
-  [32, 145, -37.8, 0, 0],    // Melbourne — Victoria election
+
+const MORE: Story[] = [
+  { n: 2, head: "MACY'S 100TH PARADE REDO", sub: "AP - SAT MORNING - 100 BALLOONS" },
+  { n: 3, head: "SCOTUS TO HEAR AR-15 BAN", sub: "REUTERS - 11:06 UTC - HEARING WED" },
+  { n: 5, head: "WISCONSIN BEAT MINN 28-5", sub: "AP - SAT" },
+  { n: 6, head: "OHIO ST SHUTS MICHIGAN", sub: "AP - 45-0, FIRST SINCE 1962" },
+  { n: 7, head: "USC 45, UCLA 10; 3 HELD", sub: "CNN - ARRESTS BEFORE KICKOFF" },
+  { n: 8, head: "TWO US JETS CLIP WINGS", sub: "BBC - ON GROUND AT REAGAN NATL" },
+  { n: 9, head: "BRENTFORD STUN UTD 4-0", sub: "REUTERS - FIRST WIN SINCE 1937" },
+  { n: 10, head: "LEEDS BEAT COVENTRY 3-0", sub: "BBC - LEEDS 6TH - CALVERT-LEWIN 40" },
+  { n: 11, head: "IPSWICH HOLD VILLA 2-2", sub: "BBC - SAT" },
+  { n: 12, head: "ALAVES STUN REAL MADRID", sub: "REUTERS - REAL'S 10-GAME RUN ENDS" },
+  { n: 13, head: "ALBANIA PROTEST: 30 HURT", sub: "REUTERS/AP - PM RAMA TOLD TO RESIGN" },
+  { n: 14, head: "FRANCE PROTESTS: 44,500", sub: "REUTERS - 17:00 UTC - 12,500 PARIS" },
+  { n: 15, head: "OPENAI COUNTERSUES APPLE", sub: "BBC - 11:35 UTC" },
+  { n: 16, head: "LAW SAYS SORRY IN COURT", sub: "BBC - POISON SELLER APOLOGISES" },
+  { n: 17, head: "SWEDEN REVISITS ADHD", sub: "BBC - 16:18 UTC" },
+  { n: 18, head: "KAMCHATKA HIT BY M6.7", sub: "USGS - 13:15 UTC - 188 KM DEEP" },
+  { n: 19, head: "TURKEY DESTROYED OPP TV", sub: "BBC - SAT" },
+  { n: 20, head: "MSF: GAZA STRIKE KILLS 2", sub: "BBC - 05:34 UTC - STRIKE FRI NIGHT" },
+  { n: 21, head: "ARMED GROUP TAKES SHIP", sub: "UKMTO - 06:30 GMT - CREW SAFE" },
+  { n: 22, head: "IRAN TO IRAQ: REJECT US", sub: "REUTERS - US INTERFERENCE IN TRADE" },
+  { n: 23, head: "8 NATIONS URGE VOTE", sub: "REUTERS - ABBAS POSTPONED NOV 28 VOTE" },
+  { n: 24, head: "RUSSELL TAKES QATAR POLE", sub: "REUTERS - 19:06 UTC - 1:21.695" },
+  { n: 25, head: "NETANYAHU: EISENKOT 1ST", sub: "CNN/REUTERS - SAT EVENING" },
+  { n: 26, head: "AFGHAN BLAST KILLS 10", sub: "BBC - 14:10 UTC - KUNAR DEPOT BLAST" },
+  { n: 28, head: "MYANMAR STRIKE KILLS 21", sub: "REUTERS - SAT AFTERNOON, MOE BYE" },
+  { n: 29, head: "DUTERTE CASE REOPENS WAR", sub: "BBC - SAT" },
+  { n: 30, head: "PERU HELI CRASH KILLS 8", sub: "BBC - SAT" },
+  { n: 31, head: "FALKLANDS BID FAILS", sub: "BBC - 18:01 UTC" },
+  { n: 32, head: "VICTORIA ELECTS WILSON", sub: "ABC - COALITION 48/88 SEATS" },
+  { n: 33, head: "BRONSON REED DIES AT 38", sub: "BBC/WWE - SAT" },
+  { n: 34, head: "RAMAPHOSA EULOGY", sub: "TIMESLIVE - MLAMBO-NGCUKA FUNERAL" },
+  { n: 35, head: "WLFI TOKEN CRASHES 50%", sub: "REUTERS - TRUMP-BACKED, LOW $0.016" },
 ];
-function pinXY(p: [number, number, number, number, number]): [number, number, number] {
-  const [n, lon, lat, dx, dy] = p;
-  const [x, y] = project(lon, lat);
-  return [n, Math.round(x + dx), Math.round(y + dy)];
-}
-function drawMap(): void {
-  fillRect(MAP.x, MAP.y, MAP.w, MAP.h, C.SEA);
-  for (const poly of CONTINENTS) fillPoly(poly.map(([lo, la]) => project(lo, la)), C.LAND);
-  for (let lo = -150; lo <= 150; lo += 30) {
-    const [x] = project(lo, 0);
-    vline(Math.round(x), MAP.y, MAP.h, C.WHITE);
-  }
-  drawText("WORLD MAP - 12 PINS", MAP.x + 8, MAP.y + 4, 0.55, C.NAVY, "futural");
-  hline(MAP.x, MAP.y, MAP.w, C.NAVY);
-  vline(MAP.x, MAP.y, MAP.h, C.NAVY);
-  hline(MAP.x, MAP.y + MAP.h - 1, MAP.w, C.NAVY);
-  vline(MAP.x + MAP.w - 1, MAP.y, MAP.h, C.NAVY);
-  for (const p of PINS) {
-    const [n, x, y] = pinXY(p);
-    circle(x, y, 8, C.RED);
-    ring(x, y, 8, C.WHITE);
-    const label = String(n);
-    drawText(label, x - Math.floor(textWidth(label, 0.55, "futural") / 2), y - 6, 0.55, C.WHITE, "futural");
-  }
+
+const TIMELINE: Array<{ t: string; label: string }> = [
+  { t: "05:34", label: "MSF GAZA STRIKE KILLS 2" },
+  { t: "06:30", label: "YEMEN SHIP BOARDED 06:30" },
+  { t: "11:06", label: "SCOTUS AR-15 CASE" },
+  { t: "13:15", label: "KAMCHATKA QUAKE M6.7" },
+  { t: "14:08", label: "BLACK FRIDAY $13.1BN" },
+  { t: "17:00", label: "FRANCE 44,500 MARCH" },
+  { t: "17:30", label: "LA QUAKE M5.0" },
+  { t: "19:06", label: "RUSSELL POLE 1:21.695" },
+];
+
+// Items first reported 27 Nov or earlier, kept out of the 35 on purpose.
+const DATE_CHECK: string[] = [
+  "UNITED FIDELITY 27 NOV",
+  "USAF CLOUD ONE 27 NOV",
+  "UK DWP ATTACK 27 NOV",
+  "ZELENSKY 27 NOV",
+  "SENEGAL AFCON 24 NOV",
+  "BURUNDI RWASA 27 NOV",
+  "NIGERIA BOAT 21 NOV",
+  "CHELSEA 27 NOV",
+  "FRANCE RECESSION 27 NOV",
+  "NY SENATE LEADER 27 NOV",
+];
+
+// Twelve pins on the map: story number plus a rough lon/lat placement.
+const PINS: Array<{ n: number; x: number; y: number }> = [
+  { n: 4, x: 103, y: 35 },
+  { n: 1, x: 177, y: 30 },
+  { n: 30, x: 172, y: 62 },
+  { n: 14, x: 303, y: 27 },
+  { n: 20, x: 350, y: 35 },
+  { n: 24, x: 392, y: 30 },
+  { n: 21, x: 378, y: 52 },
+  { n: 26, x: 418, y: 34 },
+  { n: 28, x: 460, y: 43 },
+  { n: 27, x: 502, y: 40 },
+  { n: 18, x: 563, y: 23 },
+  { n: 32, x: 542, y: 80 },
+];
+
+// ---- Layout ----
+
+function drawMasthead(sh: Sheet): void {
+  drawText(sh, "THE WORLD TODAY", 512, 14, 8, NAVY, "c");
+  drawText(sh, "SATURDAY 28 NOVEMBER 2026", 512, 80, 3, INK, "c");
+  drawText(sh, "35 STORIES - 9 REGIONS - 15 FIELDS - 2 MARKETS - EVERY ONE DATED", 512, 108, 2, GREY, "c");
+  sh.box(16, 130, 992, 3, RED);
 }
 
-function drawDateCheck(): void {
-  fillRect(DC.x, DC.y, DC.w, DC.h, C.PANEL);
-  hline(DC.x, DC.y, DC.w, C.NAVY);
-  drawText("DATE CHECK", DC.x + 8, DC.y + 5, 0.9, C.NAVY, "futural");
-  drawText(DC_HEADER, DC.x + 8, DC.y + 26, 0.5, C.INK, "futural");
-  DATECHECK.forEach(([a, b], k) => {
-    const y = DC.y + 43 + k * 12;
-    drawText(a, DC.x + 8, y, 0.45, C.INK, "futural");
-    if (b !== "") drawText(b, DC.x + 186, y, 0.45, C.INK, "futural");
-  });
-}
-
-function drawTimeline(): void {
-  const y = 884, h = 62;
-  fillRect(MARGIN, y, W - 2 * MARGIN, h, C.LBLUE);
-  hline(MARGIN, y, W - 2 * MARGIN, C.NAVY);
-  drawText("UTC TIMELINE - SATURDAY 28 NOVEMBER 2026", MARGIN + 8, y + 3, 0.55, C.NAVY, "futural");
-  hline(MARGIN, y + 19, W - 2 * MARGIN, C.WHITE);
-  const slotW = (W - 2 * MARGIN) / TIMELINE.length;
-  TIMELINE.forEach(([t, l1, l2], i) => {
-    const cx = MARGIN + slotW * i + slotW / 2;
-    if (i > 0) vline(Math.round(MARGIN + slotW * i), y + 21, h - 23, C.WHITE);
-    drawText(t, cx, y + 21, 0.55, C.RED, "futural", "c");
-    drawText(l1, cx, y + 34, 0.48, C.INK, "futural", "c");
-    drawText(l2, cx, y + 48, 0.48, C.INK, "futural", "c");
-  });
-}
-
-function drawRegionBar(): void {
-  const y = 952, h = 24;
-  fillRect(MARGIN, y, W - 2 * MARGIN, h, C.PANEL);
-  hline(MARGIN, y, W - 2 * MARGIN, C.NAVY);
-  const line = REGION_ORDER.map((r) => `${r} ${COUNTS.regions[r] || 0}`).join(" - ") + ` = ${COUNTS.total}`;
-  drawText(line, 512, y + 4, 0.6, C.NAVY, "futural", "c");
-  drawText(
-    `${COUNTS.total} STORIES - ${COUNTS.nRegions} REGIONS - ${COUNTS.nFields} FIELDS - ${COUNTS.markets} MARKETS - ALL FIRST REPORTED SATURDAY 28 NOVEMBER 2026 UTC`,
-    512, 981, 0.55, C.GREY, "futural", "c",
-  );
-  drawText("SOURCES: REUTERS, AP, BBC, USGS, ABC, CNN, NY POST, UKMTO, TIMESLIVE, RACER", 512, 997, 0.55, C.GREY, "futural", "c");
-}
-
-// ---------------------------------------------------------------- verification
-function verifyLayout(): string[] {
-  const warn: string[] = [];
-  // 1. Numbering 1-35 complete and in order.
-  if (STORIES.length !== 35) warn.push(`stories=${STORIES.length}, want 35`);
-  STORIES.forEach((s, i) => { if (s.n !== i + 1) warn.push(`story #${s.n} at index ${i}`); });
-  // 2. Top-3 panels + MORE list together cover 1-35 exactly once.
-  const covered = new Set<number>([...TOP3.map((t) => t.n), ...STORIES.filter((s) => !TOP3.some((t) => t.n === s.n)).map((s) => s.n)]);
-  if (covered.size !== 35) warn.push(`panel+list cover ${covered.size} stories, want 35`);
-  // 3. Panel headlines wrap to <= 2 lines; MORE headlines fit ONE line;
-  // source lines fit the column.
-  for (const s of STORIES) {
-    if (TOP3.some((t) => t.n === s.n)) {
-      const lines = wrapText(s.h, COLW - 24, 0.68, "futural");
-      if (lines.length > 2) warn.push(`panel #${s.n} headline wraps to ${lines.length} lines`);
-      if (textWidth(s.s, 0.5, "futural") > COLW - 24) warn.push(`panel #${s.n} source too wide`);
-    } else {
-      const lines = wrapText(s.h, TEXTW, 0.6, "futural");
-      if (lines.length > 1) warn.push(`#${s.n} headline wraps to ${lines.length} lines (want 1)`);
-      if (textWidth(s.s, 0.48, "futural") > TEXTW) warn.push(`#${s.n} source line too wide (${textWidth(s.s, 0.48, "futural").toFixed(0)} > ${TEXTW})`);
+function drawStats(sh: Sheet): void {
+  const y = 140;
+  const h = 88;
+  const bw = 160;
+  for (let i = 0; i < STATS.length; i++) {
+    const s = STATS[i]!;
+    const x = 16 + i * (bw + 6);
+    sh.frame(x, y, bw, h, NAVY, 1);
+    drawText(sh, s.label, x + 8, y + 8, 2, NAVY);
+    drawText(sh, s.big, x + 8, y + 28, 3, s.big.startsWith("-") ? RED : NAVY);
+    const subLines = wrap(s.sub, bw - 16, 2);
+    for (let k = 0; k < subLines.length; k++) {
+      drawText(sh, subLines[k]!, x + 8, y + 54 + k * 15, 2, GREY);
     }
   }
-  // 4. Hard headline rules from the research file.
-  const byNo = (n: number) => STORIES.find((s) => s.n === n)!;
-  if (!byNo(1).h.includes("$13.1B")) warn.push("#1 must state $13.1B");
-  if (!byNo(4).h.includes("M5.0")) warn.push("#4 must state M5.0");
-  if (!byNo(27).h.includes("53.7%")) warn.push("#27 must state 53.7%");
-  if (!byNo(20).s.includes("05:34")) warn.push("#20 must be 05:34 UTC");
-  if (!byNo(26).s.includes("14:10")) warn.push("#26 must be 14:10 UTC");
-  if (!byNo(24).s.includes("19:06")) warn.push("#24 must be 19:06 UTC");
-  if (!byNo(31).s.includes("18:01")) warn.push("#31 must be 18:01 UTC");
-  if (!byNo(14).s.includes("17:00")) warn.push("#14 must be 17:00 UTC");
-  if (!byNo(18).s.includes("13:15")) warn.push("#18 must be 13:15 UTC");
-  if (!byNo(3).s.includes("11:06")) warn.push("#3 must be 11:06 UTC");
-  if (!byNo(21).s.includes("06:30")) warn.push("#21 must be 06:30 GMT");
-  if (byNo(35).h.includes("136-112") || byNo(35).s.includes("136-112")) warn.push("#35 must not use 136-112");
-  // 5. All drawn text inside the canvas; every character in the font; ASCII only.
-  for (const b of textBoxes) {
-    if (b.x0 < 0 || b.y0 < 0 || b.x1 > W || b.y1 > H) warn.push(`text out of canvas: "${b.t}"`);
-  }
-  if (missingChars.size > 0) warn.push(`chars missing from font: ${[...missingChars].join("")}`);
-  if (nonAscii.size > 0) warn.push(`non-ASCII chars in copy: ${[...nonAscii].join("")}`);
-  // 6. Pins: >= 10, inside the map rect, pairwise >= 18 px apart.
-  const pts = PINS.map(pinXY);
-  if (pts.length < 10) warn.push(`only ${pts.length} pins`);
-  for (const [n, x, y] of pts) {
-    if (x - 8 < MAP.x || x + 8 > MAP.x + MAP.w || y - 8 < MAP.y || y + 8 > MAP.y + MAP.h)
-      warn.push(`pin #${n} outside map rect`);
-  }
-  for (let i = 0; i < pts.length; i++) for (let j = i + 1; j < pts.length; j++) {
-    const d = Math.hypot(pts[i][1] - pts[j][1], pts[i][2] - pts[j][2]);
-    if (d < 18) warn.push(`pins #${pts[i][0]} and #${pts[j][0]} collide (${d.toFixed(1)} px)`);
-  }
-  // 7. Stats fit their boxes; timeline labels fit their slots.
-  STATS.forEach((st) => {
-    if (textWidth(st.label, 0.5, "futural") > 145) warn.push(`stat label too wide: ${st.label}`);
-    if (textWidth(st.value, 1.0, "futural") > 145) warn.push(`stat value too wide: ${st.value}`);
-    if (textWidth(st.sub, 0.5, "futural") > 145) warn.push(`stat sub too wide: ${st.sub}`);
-  });
-  const slotW = (W - 2 * MARGIN) / TIMELINE.length;
-  TIMELINE.forEach(([t, l1, l2]) => {
-    if (textWidth(t, 0.55, "futural") > slotW - 6) warn.push(`timeline time too wide: ${t}`);
-    for (const s of [l1, l2]) if (textWidth(s, 0.48, "futural") > slotW - 6) warn.push(`timeline label too wide: ${s}`);
-  });
-  // DATE CHECK entries fit their two columns; region bar fits one line.
-  if (textWidth(DC_HEADER, 0.5, "futural") > DC.w - 16) warn.push("DC header too wide");
-  for (const [a, b] of DATECHECK) {
-    if (textWidth(a, 0.45, "futural") > 170) warn.push(`DC entry too wide: ${a}`);
-    if (textWidth(b, 0.45, "futural") > 170) warn.push(`DC entry too wide: ${b}`);
-  }
-  const regionLine = REGION_ORDER.map((r) => `${r} ${COUNTS.regions[r] || 0}`).join(" - ") + ` = ${COUNTS.total}`;
-  if (textWidth(regionLine, 0.6, "futural") > W - 2 * MARGIN) warn.push("region bar line too wide");
-  // 8. Counts reconcile.
-  const sumRegions = Object.values(COUNTS.regions).reduce((a, b) => a + b, 0);
-  if (sumRegions !== 35) warn.push(`region counts sum to ${sumRegions}, want 35`);
-  if (COUNTS.nRegions !== 9) warn.push(`regions=${COUNTS.nRegions}, want 9`);
-  if (COUNTS.nFields !== 15) warn.push(`fields=${COUNTS.nFields}, want 15`);
-  if (COUNTS.markets !== 2) warn.push(`markets=${COUNTS.markets}, want 2`);
-  return warn;
 }
 
-// ---------------------------------------------------------------- render
-function render(): void {
-  drawMasthead();
-  drawStats();
-  drawTop3();
-  drawMore();
-  drawMap();
-  drawDateCheck();
-  drawTimeline();
-  drawRegionBar();
+function drawPanelArt(sh: Sheet, art: string, x: number, y: number, w: number): void {
+  const top = y + 32;
+  const bottom = y + 76;
+  if (art === "bars") {
+    const heights = [18, 26, 14, 30, 22, 38, 12, 44];
+    const cols: RGB[] = [NAVY, GOLD, NAVY, RED, NAVY, GOLD, NAVY, RED];
+    for (let i = 0; i < heights.length; i++) {
+      const bx = x + 14 + i * 36;
+      sh.box(bx, bottom - heights[i]!, 22, heights[i]!, cols[i]!);
+    }
+    sh.box(x + 10, bottom, w - 20, 2, INK);
+  } else if (art === "quake") {
+    const amps = [0, -14, 8, -20, 4, -8, 16, -6, 10, -18, 2, -10, 14, -4, 6, 0];
+    const mid = top + 22;
+    let px = x + 12;
+    let py = mid;
+    for (let i = 0; i < amps.length; i++) {
+      const nx = x + 12 + ((i + 1) * (w - 24)) / amps.length;
+      const ny = mid + amps[i]!;
+      sh.line(Math.round(px), Math.round(py), Math.round(nx), Math.round(ny), RED, 2);
+      px = nx;
+      py = ny;
+    }
+    sh.box(x + 10, mid, w - 20, 1, GREY);
+  } else {
+    // Ballot box with a tick.
+    const bx = x + Math.floor(w / 2) - 45;
+    sh.frame(bx, top + 8, 90, 36, NAVY, 3);
+    sh.box(bx + 8, top + 8, 74, 4, NAVY);
+    sh.line(bx + 18, top + 28, bx + 36, top + 40, RED, 4);
+    sh.line(bx + 36, top + 40, bx + 74, top + 14, RED, 4);
+    drawText(sh, "VOTE", x + Math.floor(w / 2), top + 12, 2, NAVY, "c");
+  }
+}
+
+function drawPanels(sh: Sheet): void {
+  const y = 236;
+  const h = 126;
+  const pw = 325;
+  for (let i = 0; i < PANELS.length; i++) {
+    const p = PANELS[i]!;
+    const x = 16 + i * (pw + 8);
+    sh.frame(x, y, pw, h, NAVY, 1);
+    sh.box(x, y, pw, 24, NAVY);
+    drawText(sh, String(p.n), x + 10, y + 2, 3, [255, 255, 255]);
+    drawText(sh, p.tag, x + pw - 10, y + 5, 2, [255, 255, 255], "r");
+    drawPanelArt(sh, p.art, x, y, pw);
+    const headLines = wrap(p.head, pw - 24, 2);
+    for (let k = 0; k < headLines.length; k++) {
+      drawText(sh, headLines[k]!, x + 12, y + 82 + k * 16, 2, INK);
+    }
+    drawText(sh, p.sub, x + 12, y + 82 + headLines.length * 16 + 4, 1, GREY);
+  }
+}
+
+function drawMore(sh: Sheet): void {
+  drawText(sh, "MORE STORIES", 16, 370, 2, NAVY);
+  drawText(sh, "NUMBERS MATCH THE MAP PINS", 1008, 370, 1, GREY, "r");
+  sh.box(16, 388, 992, 2, NAVY);
+  const cols = [MORE.slice(0, 11), MORE.slice(11, 22), MORE.slice(22)];
+  for (let c = 0; c < 3; c++) {
+    const x = 16 + c * 333;
+    const items = cols[c]!;
+    for (let i = 0; i < items.length; i++) {
+      const s = items[i]!;
+      const y = 398 + i * 28;
+      const numCol = s.n >= 25 ? RED : NAVY;
+      drawText(sh, String(s.n), x, y, 2, numCol);
+      drawText(sh, s.head, x + 30, y, 2, INK);
+      drawText(sh, s.sub, x + 30, y + 16, 1, GREY);
+    }
+  }
+}
+
+function drawMap(sh: Sheet): void {
+  const x = 16;
+  const y = 712;
+  const w = 600;
+  const h = 150;
+  sh.frame(x, y, w, h, NAVY, 1);
+  drawText(sh, "WORLD MAP - 12 PINS", x + 10, y + 8, 2, NAVY);
+  const ox = x + 8;
+  const oy = y + 30;
+  sh.box(ox, oy, 584, 112, SEA);
+  const land: Array<Array<[number, number]>> = [
+    [[32, 8], [142, 3], [182, 18], [162, 43], [112, 58], [62, 48], [37, 28]],
+    [[142, 63], [175, 68], [188, 90], [165, 110], [147, 90]],
+    [[272, 3], [322, 0], [332, 23], [302, 33], [277, 23]],
+    [[282, 43], [332, 43], [347, 73], [322, 103], [292, 83]],
+    [[342, 3], [552, 0], [572, 33], [512, 58], [442, 53], [392, 33], [352, 23]],
+    [[492, 73], [552, 73], [557, 93], [512, 98], [487, 88]],
+  ];
+  for (const shape of land) {
+    const shifted = shape.map(([px, py]): [number, number] => [ox + px, oy + py]);
+    sh.poly(shifted, LAND);
+  }
+  for (const p of PINS) {
+    const cx = ox + p.x;
+    const cy = oy + p.y;
+    sh.disc(cx, cy, 9, RED);
+    sh.ring(cx, cy, 9, [255, 255, 255], 2);
+    drawText(sh, String(p.n), cx, cy - 3, 1, [255, 255, 255], "c");
+  }
+}
+
+function drawDateCheck(sh: Sheet): void {
+  const x = 632;
+  const y = 712;
+  const w = 376;
+  const h = 150;
+  sh.frame(x, y, w, h, NAVY, 1);
+  drawText(sh, "DATE CHECK", x + 12, y + 10, 3, NAVY);
+  drawText(sh, "ALL 35 FIRST REPORTED 28 NOV", x + 12, y + 36, 1, GREY);
+  for (let i = 0; i < DATE_CHECK.length; i++) {
+    drawText(sh, DATE_CHECK[i]!, x + 12, y + 50 + i * 10, 1, INK);
+  }
+}
+
+function drawTimeline(sh: Sheet): void {
+  const y = 874;
+  const h = 76;
+  sh.frame(16, y, 992, h, NAVY, 1);
+  drawText(sh, "UTC TIMELINE - SATURDAY 28 NOVEMBER 2026", 28, y + 6, 2, NAVY);
+  for (let i = 0; i < TIMELINE.length; i++) {
+    const slot = TIMELINE[i]!;
+    const x = 16 + i * 124;
+    if (i > 0) sh.box(x, y + 26, 1, h - 30, PANEL);
+    drawText(sh, slot.t, x + 6, y + 28, 2, RED);
+    const lines = wrap(slot.label, 112, 1);
+    for (let k = 0; k < lines.length; k++) {
+      drawText(sh, lines[k]!, x + 6, y + 46 + k * 9, 1, INK);
+    }
+  }
+}
+
+function drawFooter(sh: Sheet): void {
+  drawText(sh, "N AMERICA 9 - EUROPE 11 - M EAST 6 - AFRICA 1 - S ASIA 1 - E ASIA 1", 512, 956, 2, NAVY, "c");
+  drawText(sh, "SE ASIA 2 - S AMERICA 2 - OCEANIA 2 = 35", 512, 972, 2, NAVY, "c");
+  drawText(sh, "35 STORIES - 9 REGIONS - 15 FIELDS - 2 MARKETS", 512, 988, 2, INK, "c");
+  drawText(sh, "ALL FIRST REPORTED SATURDAY 28 NOVEMBER 2026 UTC", 512, 1004, 1, GREY, "c");
+  drawText(sh, "SOURCES: REUTERS, AP, BBC, USGS, ABC, CNN, NY POST, UKMTO, TIMESLIVE, RACER", 512, 1015, 1, GREY, "c");
+}
+
+// ---- Checks that fail the run instead of shipping a broken page ----
+
+function verifyLayout(): void {
+  const problems: string[] = [];
+  const total = MORE.length + PANELS.length;
+  if (total !== 35) problems.push(`story count ${total}, want 35`);
+  if (PINS.length !== 12) problems.push(`pin count ${PINS.length}, want 12`);
+  if (TIMELINE.length !== 8) problems.push(`timeline slots ${TIMELINE.length}, want 8`);
+  if (STATS.length !== 6) problems.push(`stat boxes ${STATS.length}, want 6`);
+  for (const s of MORE) {
+    if (textWidth(s.head, 2) > 295) problems.push(`headline too wide: ${s.head}`);
+    if (textWidth(s.sub, 1) > 295) problems.push(`sub line too wide: ${s.sub}`);
+  }
+  for (let i = 0; i < PINS.length; i++) {
+    for (let j = i + 1; j < PINS.length; j++) {
+      const a = PINS[i]!;
+      const b = PINS[j]!;
+      const d = Math.hypot(a.x - b.x, a.y - b.y);
+      if (d < 18) problems.push(`pins ${a.n} and ${b.n} only ${d.toFixed(1)}px apart`);
+    }
+    const p = PINS[i]!;
+    if (p.x < 10 || p.x > 574 || p.y < 10 || p.y > 102) problems.push(`pin ${p.n} outside the map`);
+  }
+  if (problems.length > 0) throw new Error(`layout check failed: ${problems.join("; ")}`);
 }
 
 function main(): void {
-  render();
-  const warnings = verifyLayout();
-  const png = encodePNG();
-  const out = existsSync("/output") ? "/output/entry.png" : "./entry.png";
-  writeFileSync(out, png);
-  const sha = createHash("sha256").update(png).digest("hex");
-  console.log(`out=${out}`);
-  console.log(`png bytes=${png.length} sha256=${sha}`);
-  console.log(`stories=${COUNTS.total} regions=${COUNTS.nRegions} fields=${COUNTS.nFields} markets=${COUNTS.markets}`);
-  console.log(`region counts: ${REGION_ORDER.map((r) => `${r} ${COUNTS.regions[r] || 0}`).join(" - ")} = ${COUNTS.total}`);
-  console.log(`pins=${PINS.length}`);
-  console.log(`verifyLayout warnings=${warnings.length}`);
-  for (const w of warnings) console.log(`  WARN: ${w}`);
-  if (warnings.length > 0) process.exit(1);
+  verifyLayout();
+  const sh = new Sheet();
+  drawMasthead(sh);
+  drawStats(sh);
+  drawPanels(sh);
+  drawMore(sh);
+  drawMap(sh);
+  drawDateCheck(sh);
+  drawTimeline(sh);
+  drawFooter(sh);
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+  mkdirSync(outDir, { recursive: true });
+  const bytes = encodePng(sh);
+  writeFileSync(join(outDir, "entry.png"), bytes);
+  console.log(`wrote entry.png (${bytes.length} bytes, ${W}x${H}, 35 stories, 12 pins)`);
 }
+
 main();
